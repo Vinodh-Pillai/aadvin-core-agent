@@ -1,0 +1,116 @@
+"""Phase 9: SQLAlchemy table models and session factory."""
+
+from __future__ import annotations
+
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from datetime import datetime
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Goal(Base):
+    __tablename__ = "goals"
+    goal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    description: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(32), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Task(Base):
+    __tablename__ = "tasks"
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    goal_id: Mapped[str] = mapped_column(ForeignKey("goals.goal_id"), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(32), default="pending")
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    backtrack_count: Mapped[int] = mapped_column(Integer, default=0)
+    is_dependency_install_task: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class Event(Base):
+    __tablename__ = "events"
+    event_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    event_type: Mapped[str] = mapped_column(String(64))
+    payload_json: Mapped[dict] = mapped_column(JSON)
+    timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class LearningRecord(Base):
+    __tablename__ = "learning_records"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    command_hash: Mapped[str] = mapped_column(String(128), index=True)
+    environment_signature: Mapped[str] = mapped_column(String(255))
+    goal_type: Mapped[str] = mapped_column(String(64))
+    task_type: Mapped[str] = mapped_column(String(64))
+    result: Mapped[str] = mapped_column(Text)
+    failure_signature: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    recovery_strategy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    success_flag: Mapped[bool] = mapped_column(Boolean, default=False)
+    timestamp: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class Strategy(Base):
+    __tablename__ = "strategies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    goal_type: Mapped[str] = mapped_column(String(128), index=True)
+    strategy_dag: Mapped[dict] = mapped_column(JSON)
+    success_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_used: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+# Additional required tables (minimal shapes)
+class Command(Base):
+    __tablename__ = "commands"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    task_id: Mapped[str] = mapped_column(String(64), index=True)
+    command: Mapped[str] = mapped_column(Text)
+
+
+class TaskDependency(Base):
+    __tablename__ = "task_dependencies"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(String(64), index=True)
+    depends_on_task_id: Mapped[str] = mapped_column(String(64), index=True)
+
+
+class SessionRecord(Base):
+    __tablename__ = "sessions"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    session_number: Mapped[int] = mapped_column(Integer, default=1)
+
+
+class Approval(Base):
+    __tablename__ = "approvals"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    decision: Mapped[str] = mapped_column(String(32))
+    guidance: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class AgentRecord(Base):
+    __tablename__ = "agents"
+    agent_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    role: Mapped[str] = mapped_column(String(64), default="executor")
+
+
+class StateLog(Base):
+    __tablename__ = "state_logs"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    goal_id: Mapped[str] = mapped_column(String(64), index=True)
+    current_task: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+
+
+def make_session_factory(db_url: str = "sqlite:///aadvin_core_agent.db"):
+    engine = create_engine(db_url, future=True)
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
