@@ -1,0 +1,23 @@
+[project]
+name = "aadvin-core-agent"
+version = "0.1.0"
+description = "Modular autonomous agent platform with durable workflow execution"
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "AadVin" }]
+dependencies = [
+    "pydantic>=2.7",
+    "fastapi>=0.112",
+    "sqlalchemy>=2.0",
+]
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "backend"}
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+include = ["aadvin_core_agent*"]
