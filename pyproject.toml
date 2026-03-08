@@ -7,8 +7,6 @@ requires-python = ">=3.11"
 authors = [{ name = "AadVin" }]
 dependencies = [
     "pydantic>=2.7",
-    "fastapi>=0.112",
-    "sqlalchemy>=2.0",
 ]
 
 [build-system]
