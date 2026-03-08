@@ -1,0 +1,10 @@
+{
+  "name": "aadvin-core-agent-dashboard",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "echo 'Phase 0 placeholder: frontend not initialized yet'",
+    "build": "echo 'Phase 0 placeholder build'"
+  }
+}
