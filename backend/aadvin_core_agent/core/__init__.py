@@ -1,10 +1,24 @@
-"""Core runtime package.
+"""Core runtime configuration primitives."""
 
-Keep imports minimal so utility modules can be used without optional deps installed.
-"""
+from .config import ExecutionConfig, LLMProviderConfig, RuntimeConfig, UIConfig
+from .enums import (
+    CommandApprovalMode,
+    CommandSafety,
+    GoalStatus,
+    LLMProviderType,
+    StateClassification,
+    TaskStatus,
+)
 
 __all__ = [
-    "config",
-    "enums",
-    "context_manager",
+    "CommandApprovalMode",
+    "CommandSafety",
+    "ExecutionConfig",
+    "GoalStatus",
+    "LLMProviderConfig",
+    "LLMProviderType",
+    "RuntimeConfig",
+    "StateClassification",
+    "TaskStatus",
+    "UIConfig",
 ]
