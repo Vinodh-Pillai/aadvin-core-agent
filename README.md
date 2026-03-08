@@ -6,7 +6,6 @@
 
 - ✅ Phase 0: Project skeleton initialized.
 - ✅ Phase 1: Configuration and schemas initialized.
-- ✅ Phase 2: LLM provider abstraction initialized.
 - ⏳ Remaining phases pending implementation.
 
 ## Monorepo Layout
@@ -17,4 +16,4 @@
 
 ## Next Phase
 
-Phase 3 will add environment scanning and capability detection.
+Phase 2 will add the LLM provider abstraction layer.
