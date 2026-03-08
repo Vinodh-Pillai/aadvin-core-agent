@@ -4,54 +4,17 @@ from __future__ import annotations
 
 import importlib
 import uuid
-from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
 
-from aadvin_core_agent.contracts.validator import (
-    ContractViolationError,
-    regeneration_prompt,
-    validate_contract_json,
-)
+from aadvin_core_agent.contracts.validator import ContractViolationError, validate_contract_json
 from aadvin_core_agent.core.config import ExecutionConfig, LLMProviderConfig
-from aadvin_core_agent.core.enums import CommandSafety, GoalStatus, StateClassification, TaskStatus
 from aadvin_core_agent.orchestration.executor import default_runtime
 from aadvin_core_agent.streaming.ws_hub import WebSocketHub
 
 
 def _utc_now() -> str:
     return datetime.now(tz=timezone.utc).isoformat()
-
-
-def _contract_instruction_message() -> str:
-    state_values = ", ".join(e.value for e in StateClassification)
-    safety_values = ", ".join(e.value for e in CommandSafety)
-    task_values = ", ".join(e.value for e in TaskStatus)
-    goal_values = ", ".join(e.value for e in GoalStatus)
-    return (
-        "You are the executor planner. Reply with JSON ONLY (no markdown, no prose). "
-        "Required object keys exactly: state_classification, current_task_id, command, command_safety, task_status, goal_status. "
-        f"Allowed state_classification: [{state_values}]. "
-        f"Allowed command_safety: [{safety_values}]. "
-        f"Allowed task_status: [{task_values}]. "
-        f"Allowed goal_status: [{goal_values}]. "
-        "current_task_id and command must be non-empty strings. No extra keys."
-    )
-
-
-def _event_tags(event_type: str, source: str, target: str, payload: dict[str, Any]) -> list[str]:
-    tags: set[str] = {"other"}
-    event_upper = event_type.upper()
-    if "LLM" in event_upper or source == "llm" or target == "llm":
-        tags.add("llm")
-    if source == "backend" or target == "backend":
-        tags.add("backend")
-    command_text = str(payload.get("command", "")).lower()
-    if any(token in command_text for token in (" install ", "pip install", "apt install", "npm install", "brew install")):
-        tags.add("installation")
-    if event_upper.startswith("COMMAND_"):
-        tags.add("command")
-    return sorted(tags)
 
 
 def create_api_app() -> Any:
@@ -85,22 +48,13 @@ def create_api_app() -> Any:
         max_steps_per_goal: int = 50
         max_retries_per_task: int = 3
         max_backtracks_per_task: int = 3
-        max_regenerations: int = 2
-        execute_local_command: bool = False
 
     app = FastAPI(title="AadVin Core Agent")
     hub = WebSocketHub()
     runtime = default_runtime()
     goals: dict[str, dict[str, Any]] = {}
 
-    def append_event(
-        goal_id: str,
-        event_type: str,
-        payload: dict[str, Any],
-        *,
-        source: str = "backend",
-        target: str = "backend",
-    ) -> None:
+    def append_event(goal_id: str, event_type: str, payload: dict[str, Any], *, source: str = "backend", target: str = "backend") -> None:
         goal = goals.get(goal_id)
         if not goal:
             return
@@ -110,7 +64,6 @@ def create_api_app() -> Any:
             "event_type": event_type,
             "source": source,
             "target": target,
-            "tags": _event_tags(event_type, source, target, payload),
             "payload": payload,
         }
         goal["events"].append(event)
@@ -136,8 +89,6 @@ def create_api_app() -> Any:
                 "max_steps_per_goal": 50,
                 "max_retries_per_task": 3,
                 "max_backtracks_per_task": 3,
-                "max_regenerations": 2,
-                "execute_local_command": False,
             },
         }
 
@@ -182,14 +133,9 @@ def create_api_app() -> Any:
             "nodes": [
                 {"id": "goal", "label": goal["title"]},
                 {"id": "task-1", "label": "Analyze goal"},
-                {"id": "task-2", "label": "Command proposal"},
-                {"id": "task-3", "label": "Command execution"},
+                {"id": "task-2", "label": "Execute command"},
             ],
-            "edges": [
-                {"source": "goal", "target": "task-1"},
-                {"source": "task-1", "target": "task-2"},
-                {"source": "task-2", "target": "task-3"},
-            ],
+            "edges": [{"source": "goal", "target": "task-1"}, {"source": "task-1", "target": "task-2"}],
             "status": "running" if in_progress else goal["status"],
         }
         return {**goal, "dag": dag}
@@ -208,6 +154,10 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=404, detail="Goal not found")
 
         goal["status"] = "in_progress"
+        messages = [
+            {"role": "system", "content": "Respond in strict JSON contract only."},
+            {"role": "user", "content": payload.goal_prompt},
+        ]
 
         llm_config = LLMProviderConfig(
             provider_type=payload.provider_type,
@@ -223,11 +173,6 @@ def create_api_app() -> Any:
             max_backtracks_per_task=payload.max_backtracks_per_task,
         )
 
-        messages: list[dict[str, str]] = [
-            {"role": "system", "content": _contract_instruction_message()},
-            {"role": "user", "content": payload.goal_prompt},
-        ]
-
         append_event(
             goal_id,
             "LLM_REQUEST_SENT",
@@ -237,69 +182,30 @@ def create_api_app() -> Any:
         )
         await hub.broadcast_json({"event": "LLM_REQUEST_SENT", "goal_id": goal_id})
 
-        contract = None
-        llm_content = ""
-        for attempt in range(payload.max_regenerations + 1):
-            try:
-                response = await runtime.model_orchestrator.route_request(messages=messages, config=llm_config)
-            except Exception as exc:
-                append_event(goal_id, "LLM_REQUEST_FAILED", {"error": str(exc)}, source="backend", target="ui")
-                await hub.broadcast_json({"event": "LLM_REQUEST_FAILED", "goal_id": goal_id})
-                raise HTTPException(status_code=502, detail=f"LLM request failed: {exc}") from exc
-
-            llm_content = response.get("content", "")
+        try:
+            response = await runtime.model_orchestrator.route_request(messages=messages, config=llm_config)
             append_event(
                 goal_id,
                 "LLM_RESPONSE_RECEIVED",
-                {"content": llm_content, "raw": response.get("raw", {}), "attempt": attempt + 1},
+                {"content": response.get("content", ""), "raw": response.get("raw", {})},
                 source="llm",
                 target="backend",
             )
-
+            content = response.get("content", "")
             try:
-                contract = validate_contract_json(llm_content)
-                append_event(goal_id, "CONTRACT_VALID", contract.model_dump())
-                break
+                validated = validate_contract_json(content)
+                append_event(goal_id, "CONTRACT_VALID", validated.model_dump())
+                goal["status"] = "completed"
             except ContractViolationError as exc:
-                append_event(goal_id, "CONTRACT_INVALID", {"error": str(exc), "content": llm_content, "attempt": attempt + 1})
-                if attempt >= payload.max_regenerations:
-                    break
-                messages.append({"role": "assistant", "content": llm_content})
-                messages.append({"role": "user", "content": regeneration_prompt(str(exc))})
-                append_event(
-                    goal_id,
-                    "LLM_REGENERATION_REQUESTED",
-                    {"reason": str(exc), "attempt": attempt + 2},
-                    source="backend",
-                    target="llm",
-                )
+                append_event(goal_id, "CONTRACT_INVALID", {"error": str(exc), "content": content})
 
-        if contract and payload.execute_local_command:
-            append_event(
-                goal_id,
-                "COMMAND_EXECUTION_STARTED",
-                {"command": contract.command, "task_id": contract.current_task_id},
-                source="backend",
-                target="local-shell",
-            )
-            result = await runtime.command_runner.run(contract.command)
-            append_event(
-                goal_id,
-                "COMMAND_RESULT",
-                {"task_id": contract.current_task_id, **asdict(result)},
-                source="local-shell",
-                target="backend",
-            )
+        except Exception as exc:
+            append_event(goal_id, "LLM_REQUEST_FAILED", {"error": str(exc)}, source="backend", target="ui")
+            await hub.broadcast_json({"event": "LLM_REQUEST_FAILED", "goal_id": goal_id})
+            raise HTTPException(status_code=502, detail=f"LLM request failed: {exc}") from exc
 
-        goal["status"] = "completed" if contract else "failed"
         await hub.broadcast_json({"event": "GOAL_UPDATED", "goal_id": goal_id, "status": goal["status"]})
-        return {
-            "goal_id": goal_id,
-            "status": goal["status"],
-            "event_count": len(goal["events"]),
-            "contract_valid": bool(contract),
-            "execute_local_command": payload.execute_local_command,
-        }
+        return {"goal_id": goal_id, "status": goal["status"], "event_count": len(goal["events"]) }
 
     @app.websocket("/ws/logs")
     async def ws_logs(websocket: WebSocket):
