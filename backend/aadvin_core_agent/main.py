@@ -1,7 +1,6 @@
-"""Backend entrypoint for FastAPI runtime."""
-
-from aadvin_core_agent.api.app import create_api_app
+"""Backend entrypoint placeholder for future FastAPI app."""
 
 
-def create_app():
-    return create_api_app()
+def create_app() -> str:
+    """Phase-0 placeholder app factory."""
+    return "aadvin_core_agent app placeholder"

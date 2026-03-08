@@ -2,24 +2,13 @@
 
 from __future__ import annotations
 
-import importlib
-from typing import Any
+from fastapi import FastAPI, WebSocket
 
 from aadvin_core_agent.orchestration.executor import default_runtime
 from aadvin_core_agent.streaming.ws_hub import WebSocketHub
 
 
-def create_api_app() -> Any:
-    try:
-        fastapi = importlib.import_module("fastapi")
-    except Exception as exc:
-        raise RuntimeError(
-            "FastAPI is not installed. Install project dependencies to run the API server."
-        ) from exc
-
-    FastAPI = getattr(fastapi, "FastAPI")
-    WebSocket = getattr(fastapi, "WebSocket")
-
+def create_api_app() -> FastAPI:
     app = FastAPI(title="AadVin Core Agent")
     hub = WebSocketHub()
     runtime = default_runtime()
