@@ -1,9 +1,8 @@
-import React from 'react';
-import ReactDOM from 'react-dom/client';
-import App from './App';
-
-ReactDOM.createRoot(document.getElementById('root')).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-);
+export function App() {
+  return (
+    <main>
+      <h1>AadVin Core Agent Dashboard (Phase 0)</h1>
+      <p>Frontend scaffold created. UI implementation begins in later phases.</p>
+    </main>
+  );
+}

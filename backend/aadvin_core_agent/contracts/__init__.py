@@ -1,3 +1,5 @@
-"""LLM contract package."""
+"""LLM contract schemas."""
 
-__all__ = ["llm_contract", "validator"]
+from .llm_contract import LLMExecutionResponse
+
+__all__ = ["LLMExecutionResponse"]
