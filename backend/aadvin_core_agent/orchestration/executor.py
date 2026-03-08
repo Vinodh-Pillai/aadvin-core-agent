@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any
 
 from aadvin_core_agent.agents.child_agents import ChildAgentManager
 from aadvin_core_agent.contracts.validator import ContractViolationError, validate_contract_json
-from aadvin_core_agent.core.context_manager import ContextManager
+from aadvin_core_agent.core.context_manager import ContextManager, ContextSnapshot
 from aadvin_core_agent.environment_scanner import EnvironmentScanner
 from aadvin_core_agent.execution.runner import CommandRunner
 from aadvin_core_agent.human_review.policy import should_require_human_review
@@ -44,7 +44,7 @@ class GoalExecutor:
 
         self.runtime.workflow_engine.append_event(goal_id, "COMMAND_PROPOSED", contract.model_dump())
         result = await self.runtime.command_runner.run(contract.command)
-        self.runtime.workflow_engine.append_event(goal_id, "COMMAND_RESULT", asdict(result), task_id=contract.current_task_id)
+        self.runtime.workflow_engine.append_event(goal_id, "COMMAND_RESULT", result.__dict__, task_id=contract.current_task_id)
 
         decision = should_require_human_review(
             steps=1,
@@ -59,8 +59,8 @@ class GoalExecutor:
 
         return {
             "contract": contract.model_dump(),
-            "command_result": asdict(result),
-            "human_review": asdict(decision),
+            "command_result": result.__dict__,
+            "human_review": decision.__dict__,
         }
 
 

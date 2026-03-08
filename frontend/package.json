@@ -1,21 +1,10 @@
 {
   "name": "aadvin-core-agent-dashboard",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview"
-  },
-  "dependencies": {
-    "framer-motion": "^11.3.24",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
-    "reactflow": "^11.11.4"
-  },
-  "devDependencies": {
-    "tailwindcss": "^3.4.10",
-    "vite": "^5.4.2"
+    "dev": "echo 'Phase 0 placeholder: frontend not initialized yet'",
+    "build": "echo 'Phase 0 placeholder build'"
   }
 }
