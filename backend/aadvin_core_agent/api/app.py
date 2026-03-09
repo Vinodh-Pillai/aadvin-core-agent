@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -15,6 +16,37 @@ from aadvin_core_agent.streaming.ws_hub import WebSocketHub
 
 def _utc_now() -> str:
     return datetime.now(tz=timezone.utc).isoformat()
+
+
+def _expected_contract() -> dict[str, str]:
+    return {
+        "state_classification": "progressing|blocked|retrying|backtracking|requires_human_review|completed",
+        "current_task_id": "string",
+        "command": "string",
+        "command_safety": "safe|caution|dangerous|unknown",
+        "task_status": "pending|ready|in_progress|blocked|retrying|backtracking|completed|failed",
+        "goal_status": "active|requires_human_review|completed|failed",
+    }
+
+
+def _build_curl(provider_type: str, endpoint_url: str, model_name: str, messages: list[dict[str, str]], api_key: str | None) -> str:
+    normalized = provider_type.strip().lower()
+    if normalized == "ollama":
+        payload = {"model": model_name, "messages": messages, "stream": False}
+        return (
+            f"curl -sS {endpoint_url.rstrip('/')}/api/chat "
+            "-H 'Content-Type: application/json' "
+            f"-d '{json.dumps(payload)}'"
+        )
+
+    payload = {"model": model_name, "messages": messages, "temperature": 0}
+    auth = f" -H 'Authorization: Bearer {api_key}'" if api_key else ""
+    return (
+        f"curl -sS {endpoint_url.rstrip('/')}/v1/chat/completions "
+        "-H 'Content-Type: application/json'"
+        f"{auth} "
+        f"-d '{json.dumps(payload)}'"
+    )
 
 
 def create_api_app() -> Any:
@@ -154,8 +186,15 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=404, detail="Goal not found")
 
         goal["status"] = "in_progress"
+        contract_schema = _expected_contract()
         messages = [
-            {"role": "system", "content": "Respond in strict JSON contract only."},
+            {
+                "role": "system",
+                "content": (
+                    "You are the execution planner. Return only JSON matching this exact schema with no extra keys: "
+                    f"{json.dumps(contract_schema)}"
+                ),
+            },
             {"role": "user", "content": payload.goal_prompt},
         ]
 
@@ -173,10 +212,17 @@ def create_api_app() -> Any:
             max_backtracks_per_task=payload.max_backtracks_per_task,
         )
 
+        request_curl = _build_curl(payload.provider_type, payload.endpoint_url, payload.model_name, messages, payload.api_key)
         append_event(
             goal_id,
             "LLM_REQUEST_SENT",
-            {"messages": messages, "model": payload.model_name, "provider": payload.provider_type},
+            {
+                "messages": messages,
+                "model": payload.model_name,
+                "provider": payload.provider_type,
+                "expected_contract": contract_schema,
+                "curl": request_curl,
+            },
             source="backend",
             target="llm",
         )
@@ -194,10 +240,20 @@ def create_api_app() -> Any:
             content = response.get("content", "")
             try:
                 validated = validate_contract_json(content)
-                append_event(goal_id, "CONTRACT_VALID", validated.model_dump())
-                goal["status"] = "completed"
+                validated_payload = validated.model_dump()
+                append_event(goal_id, "CONTRACT_VALID", validated_payload)
+                goal_status = validated_payload.get("goal_status")
+                if goal_status == "completed":
+                    goal["status"] = "completed"
+                elif goal_status == "failed":
+                    goal["status"] = "failed"
+                elif goal_status == "requires_human_review":
+                    goal["status"] = "paused-human-review"
+                else:
+                    goal["status"] = "in_progress"
             except ContractViolationError as exc:
                 append_event(goal_id, "CONTRACT_INVALID", {"error": str(exc), "content": content})
+                goal["status"] = "failed"
 
         except Exception as exc:
             append_event(goal_id, "LLM_REQUEST_FAILED", {"error": str(exc)}, source="backend", target="ui")
@@ -205,7 +261,7 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=502, detail=f"LLM request failed: {exc}") from exc
 
         await hub.broadcast_json({"event": "GOAL_UPDATED", "goal_id": goal_id, "status": goal["status"]})
-        return {"goal_id": goal_id, "status": goal["status"], "event_count": len(goal["events"]) }
+        return {"goal_id": goal_id, "status": goal["status"], "event_count": len(goal["events"])}
 
     @app.websocket("/ws/logs")
     async def ws_logs(websocket: WebSocket):
