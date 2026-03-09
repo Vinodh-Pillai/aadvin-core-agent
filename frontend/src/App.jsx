@@ -100,6 +100,7 @@ export default function App() {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [selectedGoalId, setSelectedGoalId] = useState(null);
+  const [homeError, setHomeError] = useState('');
 
   const selectedGoal = useMemo(() => goals.find((goal) => goal.id === selectedGoalId) ?? null, [goals, selectedGoalId]);
 
@@ -159,7 +160,6 @@ export default function App() {
   };
 
   const sendGoalToBackend = async (goal) => {
-
     const responseFormat = {
       state_classification: 'progressing|blocked|retrying|backtracking|requires_human_review|completed',
       current_task_id: 'string',
@@ -257,9 +257,13 @@ export default function App() {
     }
   };
 
-  const handleCreateGoal = (event) => {
+  const handleCreateGoal = async (event) => {
     event.preventDefault();
-    if (!title.trim()) return;
+    if (!title.trim()) {
+      setHomeError('Goal title is required.');
+      return;
+    }
+    setHomeError('');
 
     const createGoalRequest = async () => {
       const createRes = await fetch(`${settings.apiBaseUrl}/api/goals`, {
@@ -271,15 +275,18 @@ export default function App() {
       return createRes.json();
     };
 
-    createGoalRequest().then((created) => {
+    try {
+      const created = await createGoalRequest();
       const goal = createGoal(created.goal_id, title.trim(), description.trim(), created.created_at);
       setGoals((previous) => [goal, ...previous]);
       setSelectedGoalId(goal.id);
       setPage(`goal:${goal.id}`);
       runGoal(goal);
-    });
-    setTitle('');
-    setDescription('');
+      setTitle('');
+      setDescription('');
+    } catch (error) {
+      setHomeError(`Unable to create goal: ${error.message}`);
+    }
   };
 
   const handleNodeClick = (node) => {
@@ -427,11 +434,11 @@ export default function App() {
         </div>
       </header>
 
-
       {page === 'home' && (
         <section className="grid-layout">
           <article className="glossy-panel card">
             <h2>Create Goal</h2>
+            {homeError && <p className="error-banner">{homeError}</p>}
             <form className="goal-form" onSubmit={handleCreateGoal}>
               <label>Goal title<input value={title} onChange={(event) => setTitle(event.target.value)} /></label>
               <label>
