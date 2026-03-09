@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo } from 'react';
-import ReactFlow, { Background, Controls, MiniMap } from 'reactflow';
+import ReactFlow, { Background, Controls, MiniMap, Position } from 'reactflow';
 import 'reactflow/dist/style.css';
 
 const placeholderNodes = [
@@ -47,8 +47,10 @@ function layoutNodes(nodes, edges) {
     return {
       id: node.id,
       data: { label: node.label || node.data?.label || node.id },
-      position: node.position || { x: 80 + level * 260, y: 20 + lane * 120 },
+      position: node.position || { x: 80 + lane * 260, y: 20 + level * 140 },
       style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa', padding: 6, width: 220 },
+      sourcePosition: Position.Bottom,
+      targetPosition: Position.Top,
       meta: node.meta
     };
   });

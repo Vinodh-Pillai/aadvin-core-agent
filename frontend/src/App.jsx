@@ -13,9 +13,6 @@ const initialSettings = {
   llmTimeoutMs: 300000
 };
 
-const navItems = [
-  { key: 'home', label: 'Home' }
-];
 
 function nowStamp() {
   return new Date().toLocaleTimeString();
@@ -108,35 +105,41 @@ export default function App() {
 
   useEffect(() => {
     const loadGoals = async () => {
-      const listRes = await fetch(`${settings.apiBaseUrl}/api/goals`);
-      if (!listRes.ok) return;
-      const data = await listRes.json();
-      const hydrated = await Promise.all((data.goals || []).map(async (item) => {
-        const eventsRes = await fetch(`${settings.apiBaseUrl}/api/goals/${item.goal_id}/events`);
-        const eventsData = eventsRes.ok ? await eventsRes.json() : { events: [] };
-        const base = createGoal(item.goal_id, item.title, item.description, item.created_at);
-        const plan = buildPlanFromBackend(base, eventsData.events || []);
-        const nextStepCount = Math.max(0, (eventsData.events || []).filter((event) => event.event_type === 'CONTRACT_VALID').length);
-        const thresholdReached = nextStepCount >= settings.maxSteps;
-        const requiresReview = thresholdReached;
-        const nodes = requiresReview ? plan.nodes : (plan.nodes || []).filter((node) => node.id !== plan.humanNodeId);
-        const edges = requiresReview
-          ? plan.edges
-          : [
-              ...(plan.edges || []).filter((edge) => edge.source !== plan.humanNodeId && edge.target !== plan.humanNodeId),
-              { source: `${base.id}-task-2`, target: `${base.id}-task-3` }
-            ];
-        return {
-          ...base,
-          status: item.status,
-          nodes,
-          edges,
-          events: (eventsData.events || []).map((event) => `[${new Date(event.timestamp).toLocaleTimeString()}] ${event.event_type}`),
-          stepCount: nextStepCount,
-          pendingReview: requiresReview ? { nodeId: plan.humanNodeId, explanation: `Step budget reached (${nextStepCount}/${settings.maxSteps}). Human approval required to continue.` } : null
-        };
-      }));
-      setGoals(hydrated.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))));
+      try {
+        const listRes = await fetch(`${settings.apiBaseUrl}/api/goals`);
+        if (!listRes.ok) return;
+        const data = await listRes.json();
+        const hydrated = await Promise.all((data.goals || []).map(async (item) => {
+          const eventsRes = await fetch(`${settings.apiBaseUrl}/api/goals/${item.goal_id}/events`);
+          const eventsData = eventsRes.ok ? await eventsRes.json() : { events: [] };
+          const base = createGoal(item.goal_id, item.title, item.description, item.created_at);
+          const plan = buildPlanFromBackend(base, eventsData.events || []);
+          const nextStepCount = Math.max(0, (eventsData.events || []).filter((event) => event.event_type === 'CONTRACT_VALID').length);
+          const thresholdReached = nextStepCount >= settings.maxSteps;
+          const requiresReview = thresholdReached;
+          const nodes = requiresReview ? plan.nodes : (plan.nodes || []).filter((node) => node.id !== plan.humanNodeId);
+          const edges = requiresReview
+            ? plan.edges
+            : [
+                ...(plan.edges || []).filter((edge) => edge.source !== plan.humanNodeId && edge.target !== plan.humanNodeId),
+                { source: `${base.id}-task-2`, target: `${base.id}-task-3` }
+              ];
+          return {
+            ...base,
+            status: item.status,
+            nodes,
+            edges,
+            events: (eventsData.events || []).map((event) => `[${new Date(event.timestamp).toLocaleTimeString()}] ${event.event_type}`),
+            stepCount: nextStepCount,
+            pendingReview: requiresReview ? { nodeId: plan.humanNodeId, explanation: `Step budget reached (${nextStepCount}/${settings.maxSteps}). Human approval required to continue.` } : null
+          };
+        }));
+        setGoals(hydrated.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))));
+      } catch {
+        const demo = createGoal('demo-goal', 'Offline demo goal', 'Backend unavailable. Showing sample DAG for UI preview.');
+        const plan = buildMockPlan(demo);
+        setGoals([{ ...demo, status: 'progressing', nodes: plan.nodes.filter((node) => node.id !== plan.humanNodeId), edges: [...(plan.edges || []).filter((edge) => edge.source !== plan.humanNodeId && edge.target !== plan.humanNodeId), { source: `${demo.id}-task-2`, target: `${demo.id}-task-3` }], events: [...demo.events, `[${nowStamp()}] Backend unavailable - sample DAG loaded`] }]);
+      }
     };
     loadGoals();
   }, [settings.apiBaseUrl, settings.maxSteps]);
@@ -383,26 +386,47 @@ export default function App() {
     );
   };
 
+  const renderSettings = () => (
+    <section className="grid-layout">
+      <article className="glossy-panel card">
+        <h2>Runtime Settings</h2>
+        <p className="muted">Configure API endpoint, model provider, and safety limits for new goal runs.</p>
+        <div className="settings-grid">
+          <label>API Base URL<input value={settings.apiBaseUrl} onChange={(event) => setSettings((prev) => ({ ...prev, apiBaseUrl: event.target.value }))} /></label>
+          <label>Provider<input value={settings.provider} onChange={(event) => setSettings((prev) => ({ ...prev, provider: event.target.value }))} /></label>
+          <label>Endpoint URL<input value={settings.endpoint} onChange={(event) => setSettings((prev) => ({ ...prev, endpoint: event.target.value }))} /></label>
+          <label>Model<input value={settings.model} onChange={(event) => setSettings((prev) => ({ ...prev, model: event.target.value }))} /></label>
+          <label>Approval Mode
+            <select value={settings.approvalMode} onChange={(event) => setSettings((prev) => ({ ...prev, approvalMode: event.target.value }))}>
+              <option value="auto">auto</option>
+              <option value="human_required">human_required</option>
+            </select>
+          </label>
+          <label>LLM Timeout (ms)<input type="number" min="1000" step="1000" value={settings.llmTimeoutMs} onChange={(event) => setSettings((prev) => ({ ...prev, llmTimeoutMs: Number(event.target.value) || prev.llmTimeoutMs }))} /></label>
+          <label>Max Steps<input type="number" min="1" value={settings.maxSteps} onChange={(event) => setSettings((prev) => ({ ...prev, maxSteps: Number(event.target.value) || prev.maxSteps }))} /></label>
+          <label>Max Retries<input type="number" min="0" value={settings.maxRetries} onChange={(event) => setSettings((prev) => ({ ...prev, maxRetries: Number(event.target.value) || prev.maxRetries }))} /></label>
+          <label>Max Backtracks<input type="number" min="0" value={settings.maxBacktracks} onChange={(event) => setSettings((prev) => ({ ...prev, maxBacktracks: Number(event.target.value) || prev.maxBacktracks }))} /></label>
+        </div>
+      </article>
+    </section>
+  );
+
   return (
     <main className="app-shell">
       <header className="hero glossy-panel">
         <div>
           <p className="eyebrow">AadVin Core Agent</p>
-          <h1>Autonomous Runtime Dashboard</h1>
+          <h1 className="title-with-home">
+            <button className="home-icon-btn" onClick={() => setPage('home')} aria-label="Home">⌂</button>
+            <span>Autonomous Runtime Dashboard</span>
+          </h1>
           <p className="muted">Home has goals; each goal has details page with DAG and activity monitor.</p>
         </div>
         <div className="hero-actions">
-          <button className="icon-btn" aria-label="Settings">⚙️</button>
+          <button className="icon-btn" aria-label="Settings" onClick={() => setPage('settings')}>⚙️</button>
         </div>
       </header>
 
-      <nav className="glossy-panel nav-panel">
-        {navItems.map((item) => (
-          <button key={item.key} className={`nav-btn ${page === item.key ? 'active' : ''}`} onClick={() => setPage(item.key)}>
-            {item.label}
-          </button>
-        ))}
-      </nav>
 
       {page === 'home' && (
         <section className="grid-layout">
@@ -448,6 +472,7 @@ export default function App() {
       )}
 
       {page.startsWith('goal:') && renderGoalDetail()}
+      {page === 'settings' && renderSettings()}
     </main>
   );
 }
