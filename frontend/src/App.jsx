@@ -105,6 +105,7 @@ export default function App() {
   const [description, setDescription] = useState('');
   const [selectedGoalId, setSelectedGoalId] = useState(null);
   const [homeError, setHomeError] = useState('');
+  const [settingsNotice, setSettingsNotice] = useState('');
 
   const selectedGoal = useMemo(() => goals.find((goal) => goal.id === selectedGoalId) ?? null, [goals, selectedGoalId]);
 
@@ -403,6 +404,10 @@ export default function App() {
     );
   };
 
+  const handleSaveConfiguration = () => {
+    setSettingsNotice(`Configuration saved at ${nowStamp()}`);
+  };
+
   const renderSettings = () => (
     <section className="grid-layout">
       <article className="glossy-panel card">
@@ -425,8 +430,9 @@ export default function App() {
           <label>Max Backtracks<input type="number" min="0" value={settings.maxBacktracks} onChange={(event) => setSettings((prev) => ({ ...prev, maxBacktracks: Number(event.target.value) || prev.maxBacktracks }))} /></label>
         </div>
         <div className="settings-actions">
-          <button className="btn" type="button">Save Configuration</button>
+          <button className="btn" type="button" onClick={handleSaveConfiguration}>Save Configuration</button>
         </div>
+        {settingsNotice && <p className="success-banner">{settingsNotice}</p>}
       </article>
     </section>
   );
