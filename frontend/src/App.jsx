@@ -3,6 +3,7 @@ import TaskGraph from './components/TaskGraph';
 import HumanReviewModal from './components/HumanReviewModal';
 
 const initialSettings = {
+  apiBaseUrl: 'http://127.0.0.1:8000',
   provider: 'ollama',
   endpoint: 'http://localhost:11434',
   model: 'llama3.1:8b',
@@ -27,6 +28,7 @@ function createGoal(title, description) {
   const stamp = nowStamp();
   return {
     id,
+    backendId: null,
     title,
     description,
     status: 'queued',
@@ -72,6 +74,59 @@ function buildMockPlan(goal) {
     edges,
     command: `python backend/main.py --goal \"${goal.title}\"`
   };
+}
+
+function createActivityEntry(goalId, type, direction, message, payload) {
+  return {
+    id: `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+    goalId,
+    timestamp: nowStamp(),
+    type,
+    direction,
+    message,
+    payload
+  };
+}
+
+function buildMockPlan(goal) {
+  const humanNodeId = `${goal.id}-human-review`;
+  const task1 = `Analyze requirement: ${goal.title}`;
+  const task2 = `Use description context: ${goal.description || 'No details provided'}`;
+  const task3 = 'Execute and validate deliverables';
+
+  return {
+    tasks: [task1, task2, task3],
+    nodes: [
+      { id: `goal-${goal.id}`, label: goal.title },
+      { id: `${goal.id}-task-1`, label: task1 },
+      { id: `${goal.id}-task-2`, label: task2 },
+      {
+        id: humanNodeId,
+        label: 'Human Review (Paused)',
+        style: { background: '#3f1d1d', color: '#fff', border: '1px solid #f87171' },
+        meta: {
+          kind: 'human-review',
+          explanation: 'LLM requested human validation before final command execution.'
+        }
+      },
+      { id: `${goal.id}-task-3`, label: task3 }
+    ],
+    edges: [
+      { source: `goal-${goal.id}`, target: `${goal.id}-task-1` },
+      { source: `${goal.id}-task-1`, target: `${goal.id}-task-2` },
+      { source: `${goal.id}-task-2`, target: humanNodeId },
+      { source: humanNodeId, target: `${goal.id}-task-3` }
+    ],
+    humanNodeId,
+    command: `python backend/main.py --goal \"${goal.title}\"`
+  };
+}
+
+function buildPlanFromBackend(goal, backendEvents) {
+  const llmResponseEvent = backendEvents.find((event) => event.event_type === 'LLM_RESPONSE_RECEIVED');
+  const llmCommand = llmResponseEvent?.payload?.raw?.command || llmResponseEvent?.payload?.content || `python backend/main.py --goal \"${goal.title}\"`;
+  const plan = buildMockPlan(goal);
+  return { ...plan, command: llmCommand };
 }
 
 export default function App() {

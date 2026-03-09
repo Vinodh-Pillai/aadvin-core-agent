@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import ReactFlow from 'reactflow';
 import 'reactflow/dist/style.css';
 
@@ -17,7 +17,8 @@ function withPositions(nodes) {
     id: node.id,
     data: { label: node.label || node.data?.label || node.id },
     position: node.position || { x: 40 + index * 180, y: 20 + (index % 2) * 120 },
-    style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa' }
+    style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa' },
+    meta: node.meta
   }));
 }
 
@@ -29,10 +30,17 @@ function withEdgeIds(edges) {
   }));
 }
 
-export default function TaskGraph({ nodes, edges }) {
+export default function TaskGraph({ nodes, edges, onNodeClick }) {
+  const handleNodeClick = useCallback(
+    (_event, node) => {
+      onNodeClick?.(node);
+    },
+    [onNodeClick]
+  );
+
   return (
     <div style={{ height: 300, borderRadius: 12, overflow: 'hidden' }}>
-      <ReactFlow nodes={withPositions(nodes)} edges={withEdgeIds(edges)} fitView />
+      <ReactFlow nodes={withPositions(nodes)} edges={withEdgeIds(edges)} fitView onNodeClick={handleNodeClick} />
     </div>
   );
 }
