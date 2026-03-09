@@ -1,6 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import TaskGraph from './components/TaskGraph';
-import HumanReviewModal from './components/HumanReviewModal';
 
 const initialSettings = {
   apiBaseUrl: 'http://127.0.0.1:8000',
@@ -11,29 +10,26 @@ const initialSettings = {
   maxSteps: 80,
   maxRetries: 3,
   maxBacktracks: 2,
-  llmTimeoutMs: 300000,
-  useMockLlm: false
+  llmTimeoutMs: 300000
 };
 
 const navItems = [
-  { key: 'home', label: 'Home' },
-  { key: 'config', label: 'Configuration' }
+  { key: 'home', label: 'Home' }
 ];
 
 function nowStamp() {
   return new Date().toLocaleTimeString();
 }
 
-function createGoal(title, description) {
-  const id = `goal-${Math.random().toString(36).slice(2, 8)}`;
+function createGoal(id, title, description, createdAt) {
   const stamp = nowStamp();
   return {
     id,
-    backendId: null,
+    backendId: id,
     title,
     description,
     status: 'queued',
-    createdAt: stamp,
+    createdAt: createdAt || stamp,
     nodes: [],
     edges: [],
     pendingReview: null,
@@ -101,7 +97,6 @@ function buildPlanFromBackend(goal, backendEvents) {
 }
 
 export default function App() {
-  const [openReview, setOpenReview] = useState(false);
   const [settings, setSettings] = useState(initialSettings);
   const [goals, setGoals] = useState([]);
   const [page, setPage] = useState('home');
@@ -110,6 +105,41 @@ export default function App() {
   const [selectedGoalId, setSelectedGoalId] = useState(null);
 
   const selectedGoal = useMemo(() => goals.find((goal) => goal.id === selectedGoalId) ?? null, [goals, selectedGoalId]);
+
+  useEffect(() => {
+    const loadGoals = async () => {
+      const listRes = await fetch(`${settings.apiBaseUrl}/api/goals`);
+      if (!listRes.ok) return;
+      const data = await listRes.json();
+      const hydrated = await Promise.all((data.goals || []).map(async (item) => {
+        const eventsRes = await fetch(`${settings.apiBaseUrl}/api/goals/${item.goal_id}/events`);
+        const eventsData = eventsRes.ok ? await eventsRes.json() : { events: [] };
+        const base = createGoal(item.goal_id, item.title, item.description, item.created_at);
+        const plan = buildPlanFromBackend(base, eventsData.events || []);
+        const nextStepCount = Math.max(0, (eventsData.events || []).filter((event) => event.event_type === 'CONTRACT_VALID').length);
+        const thresholdReached = nextStepCount >= settings.maxSteps;
+        const requiresReview = thresholdReached;
+        const nodes = requiresReview ? plan.nodes : (plan.nodes || []).filter((node) => node.id !== plan.humanNodeId);
+        const edges = requiresReview
+          ? plan.edges
+          : [
+              ...(plan.edges || []).filter((edge) => edge.source !== plan.humanNodeId && edge.target !== plan.humanNodeId),
+              { source: `${base.id}-task-2`, target: `${base.id}-task-3` }
+            ];
+        return {
+          ...base,
+          status: item.status,
+          nodes,
+          edges,
+          events: (eventsData.events || []).map((event) => `[${new Date(event.timestamp).toLocaleTimeString()}] ${event.event_type}`),
+          stepCount: nextStepCount,
+          pendingReview: requiresReview ? { nodeId: plan.humanNodeId, explanation: `Step budget reached (${nextStepCount}/${settings.maxSteps}). Human approval required to continue.` } : null
+        };
+      }));
+      setGoals(hydrated.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))));
+    };
+    loadGoals();
+  }, [settings.apiBaseUrl, settings.maxSteps]);
 
   const markGoal = (goalId, patch) => {
     setGoals((previous) => previous.map((item) => (item.id === goalId ? { ...item, ...patch } : item)));
@@ -126,14 +156,6 @@ export default function App() {
   };
 
   const sendGoalToBackend = async (goal) => {
-    const createRes = await fetch(`${settings.apiBaseUrl}/api/goals`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: goal.title, description: goal.description })
-    });
-
-    if (!createRes.ok) throw new Error(`Goal create failed: ${createRes.status}`);
-    const created = await createRes.json();
 
     const responseFormat = {
       state_classification: 'progressing|blocked|retrying|backtracking|requires_human_review|completed',
@@ -145,10 +167,10 @@ export default function App() {
     };
 
     const goalPrompt = `Title: ${goal.title}\nDescription: ${goal.description}\nReturn strict JSON in this schema: ${JSON.stringify(responseFormat)}`;
-    const curlPreview = `curl -X POST ${settings.apiBaseUrl}/api/goals/${created.goal_id}/run -H "Content-Type: application/json" -d '${JSON.stringify({ goal_prompt: goalPrompt, provider_type: settings.provider, endpoint_url: settings.endpoint, model_name: settings.model, timeout: Math.floor(settings.llmTimeoutMs / 1000), max_steps_per_goal: settings.maxSteps, max_retries_per_task: settings.maxRetries, max_backtracks_per_task: settings.maxBacktracks })}'`;
+    const curlPreview = `curl -X POST ${settings.apiBaseUrl}/api/goals/${goal.backendId}/run -H "Content-Type: application/json" -d '${JSON.stringify({ goal_prompt: goalPrompt, provider_type: settings.provider, endpoint_url: settings.endpoint, model_name: settings.model, timeout: Math.floor(settings.llmTimeoutMs / 1000), max_steps_per_goal: settings.maxSteps, max_retries_per_task: settings.maxRetries, max_backtracks_per_task: settings.maxBacktracks })}'`;
     addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Planner request sent to backend/LLM with explicit contract', { goalPrompt, responseFormat, curl: curlPreview }));
 
-    const runRes = await fetch(`${settings.apiBaseUrl}/api/goals/${created.goal_id}/run`, {
+    const runRes = await fetch(`${settings.apiBaseUrl}/api/goals/${goal.backendId}/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -166,10 +188,10 @@ export default function App() {
     if (!runRes.ok) throw new Error(`Goal run failed: ${runRes.status}`);
     const runData = await runRes.json();
 
-    const eventsRes = await fetch(`${settings.apiBaseUrl}/api/goals/${created.goal_id}/events`);
+    const eventsRes = await fetch(`${settings.apiBaseUrl}/api/goals/${goal.backendId}/events`);
     const eventsData = eventsRes.ok ? await eventsRes.json() : { events: [] };
 
-    return { created, runData, backendEvents: eventsData.events || [] };
+    return { created: { goal_id: goal.backendId }, runData, backendEvents: eventsData.events || [] };
   };
 
   const runGoal = async (goal) => {
@@ -177,23 +199,7 @@ export default function App() {
 
     const timeoutWindow = settings.llmTimeoutMs;
     const execution = async () => {
-      if (settings.useMockLlm) {
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        const plan = buildMockPlan(goal);
-        addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Testing-only mock planner request', {
-          title: goal.title,
-          description: goal.description,
-          response_format: 'LLMExecutionResponse + DAG metadata'
-        }));
-        addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'response', 'Testing-only mock planner response', {
-          command: plan.command,
-          tasks: plan.tasks
-        }));
-        return { plan: { ...plan, stepIncrement: 1 }, backendSource: 'mock' };
-      }
-
       const backendData = await sendGoalToBackend(goal);
-      markGoal(goal.id, { backendId: backendData.created.goal_id });
       const plan = buildPlanFromBackend(goal, backendData.backendEvents);
       addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'response', 'LLM response received via backend', {
         goalId: backendData.created.goal_id,
@@ -211,7 +217,7 @@ export default function App() {
 
       const nextStepCount = (goal.stepCount || 0) + (plan.stepIncrement || 1);
       const thresholdReached = nextStepCount >= settings.maxSteps;
-      const requiresReview = settings.approvalMode === 'confirm' || thresholdReached || plan.contract?.goal_status === 'requires_human_review';
+      const requiresReview = thresholdReached;
       const nodes = requiresReview ? plan.nodes : (plan.nodes || []).filter((node) => node.id !== plan.humanNodeId);
       const edges = requiresReview
         ? plan.edges
@@ -252,13 +258,25 @@ export default function App() {
     event.preventDefault();
     if (!title.trim()) return;
 
-    const goal = createGoal(title.trim(), description.trim());
-    setGoals((previous) => [goal, ...previous]);
-    setSelectedGoalId(goal.id);
-    setPage(`goal:${goal.id}`);
+    const createGoalRequest = async () => {
+      const createRes = await fetch(`${settings.apiBaseUrl}/api/goals`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title.trim(), description: description.trim() })
+      });
+      if (!createRes.ok) throw new Error(`Goal create failed: ${createRes.status}`);
+      return createRes.json();
+    };
+
+    createGoalRequest().then((created) => {
+      const goal = createGoal(created.goal_id, title.trim(), description.trim(), created.created_at);
+      setGoals((previous) => [goal, ...previous]);
+      setSelectedGoalId(goal.id);
+      setPage(`goal:${goal.id}`);
+      runGoal(goal);
+    });
     setTitle('');
     setDescription('');
-    runGoal(goal);
   };
 
   const handleNodeClick = (node) => {
@@ -371,11 +389,10 @@ export default function App() {
         <div>
           <p className="eyebrow">AadVin Core Agent</p>
           <h1>Autonomous Runtime Dashboard</h1>
-          <p className="muted">Home has only goals; each goal has details page with DAG and activity monitor.</p>
+          <p className="muted">Home has goals; each goal has details page with DAG and activity monitor.</p>
         </div>
         <div className="hero-actions">
-          <button className="icon-btn" aria-label="Open configuration" onClick={() => setPage('config')}>⚙️</button>
-          <button className="btn btn-secondary" onClick={() => setOpenReview(true)}>Open Human Review</button>
+          <button className="icon-btn" aria-label="Settings">⚙️</button>
         </div>
       </header>
 
@@ -431,26 +448,6 @@ export default function App() {
       )}
 
       {page.startsWith('goal:') && renderGoalDetail()}
-
-      {page === 'config' && (
-        <section className="glossy-panel card">
-          <h2>Configuration</h2>
-          <div className="settings-grid">
-            <label>API Base URL<input value={settings.apiBaseUrl} onChange={(event) => setSettings((s) => ({ ...s, apiBaseUrl: event.target.value }))} /></label>
-            <label>Use mock LLM<select value={String(settings.useMockLlm)} onChange={(event) => setSettings((s) => ({ ...s, useMockLlm: event.target.value === 'true' }))}><option value="true">true</option><option value="false">false</option></select></label>
-            <label>Provider<select value={settings.provider} onChange={(event) => setSettings((s) => ({ ...s, provider: event.target.value }))}><option value="ollama">Ollama</option><option value="openai-compatible">OpenAI-compatible</option><option value="vllm">vLLM / LM Studio</option></select></label>
-            <label>Endpoint<input value={settings.endpoint} onChange={(event) => setSettings((s) => ({ ...s, endpoint: event.target.value }))} /></label>
-            <label>Model<input value={settings.model} onChange={(event) => setSettings((s) => ({ ...s, model: event.target.value }))} /></label>
-            <label>Approval mode<select value={settings.approvalMode} onChange={(event) => setSettings((s) => ({ ...s, approvalMode: event.target.value }))}><option value="auto">auto</option><option value="confirm">confirm</option><option value="safe-only">safe-only</option></select></label>
-            <label>LLM timeout (ms)<input type="number" min="1000" step="1000" value={settings.llmTimeoutMs} onChange={(event) => setSettings((s) => ({ ...s, llmTimeoutMs: Number(event.target.value) || 300000 }))} /></label>
-            <label>Max steps<input type="number" min="1" value={settings.maxSteps} onChange={(event) => setSettings((s) => ({ ...s, maxSteps: Number(event.target.value) || 1 }))} /></label>
-            <label>Max retries<input type="number" min="0" value={settings.maxRetries} onChange={(event) => setSettings((s) => ({ ...s, maxRetries: Number(event.target.value) || 0 }))} /></label>
-            <label>Max backtracks<input type="number" min="0" value={settings.maxBacktracks} onChange={(event) => setSettings((s) => ({ ...s, maxBacktracks: Number(event.target.value) || 0 }))} /></label>
-          </div>
-        </section>
-      )}
-
-      <HumanReviewModal open={openReview} onClose={() => setOpenReview(false)} />
     </main>
   );
 }

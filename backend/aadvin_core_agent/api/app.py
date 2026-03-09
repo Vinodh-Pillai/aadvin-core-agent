@@ -6,6 +6,8 @@ import importlib
 import json
 import uuid
 from datetime import datetime, timezone
+import sqlite3
+from pathlib import Path
 from typing import Any
 
 from aadvin_core_agent.contracts.validator import ContractViolationError, validate_contract_json
@@ -62,6 +64,7 @@ def create_api_app() -> Any:
     HTTPException = getattr(fastapi, "HTTPException")
     WebSocket = getattr(fastapi, "WebSocket")
     Body = getattr(fastapi, "Body")
+    CORSMiddleware = getattr(importlib.import_module("fastapi.middleware.cors"), "CORSMiddleware")
     BaseModel = getattr(pydantic, "BaseModel")
     Field = getattr(pydantic, "Field")
 
@@ -82,9 +85,79 @@ def create_api_app() -> Any:
         max_backtracks_per_task: int = 3
 
     app = FastAPI(title="AadVin Core Agent")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     hub = WebSocketHub()
     runtime = default_runtime()
     goals: dict[str, dict[str, Any]] = {}
+    db_path = Path("aadvin_core_agent.db")
+
+    def _connect_db() -> sqlite3.Connection:
+        return sqlite3.connect(db_path)
+
+    def _init_goals_table() -> None:
+        with _connect_db() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS goals (
+                    goal_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def _upsert_goal(goal: dict[str, Any]) -> None:
+        with _connect_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO goals (goal_id, title, description, status, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(goal_id) DO UPDATE SET
+                  title=excluded.title,
+                  description=excluded.description,
+                  status=excluded.status,
+                  created_at=excluded.created_at
+                """,
+                (goal["goal_id"], goal["title"], goal["description"], goal["status"], goal["created_at"]),
+            )
+
+    def _load_goals() -> dict[str, dict[str, Any]]:
+        with _connect_db() as conn:
+            rows = conn.execute("SELECT goal_id, title, description, status, created_at FROM goals").fetchall()
+
+        loaded: dict[str, dict[str, Any]] = {}
+        for goal_id, title, description, status, created_at in rows:
+            replayed = runtime.workflow_engine.replay(goal_id)
+            loaded[goal_id] = {
+                "goal_id": goal_id,
+                "title": title,
+                "description": description,
+                "status": status,
+                "created_at": created_at,
+                "events": [
+                    {
+                        "id": str(item["event_id"]),
+                        "timestamp": item["timestamp"],
+                        "event_type": item["event_type"],
+                        "source": item["payload_json"].get("source", "backend"),
+                        "target": item["payload_json"].get("target", "backend"),
+                        "payload": item["payload_json"],
+                    }
+                    for item in replayed.get("events", [])
+                ],
+            }
+        return loaded
+
+    _init_goals_table()
+    goals = _load_goals()
 
     def append_event(goal_id: str, event_type: str, payload: dict[str, Any], *, source: str = "backend", target: str = "backend") -> None:
         goal = goals.get(goal_id)
@@ -100,6 +173,7 @@ def create_api_app() -> Any:
         }
         goal["events"].append(event)
         runtime.workflow_engine.append_event(goal_id, event_type, event)
+        _upsert_goal(goal)
 
     @app.get("/health")
     async def health() -> dict:
@@ -151,7 +225,14 @@ def create_api_app() -> Any:
             "events": [],
         }
         goals[goal_id] = goal
-        append_event(goal_id, "GOAL_CREATED", {"title": payload.title}, source="ui", target="backend")
+        _upsert_goal(goal)
+        append_event(
+            goal_id,
+            "GOAL_CREATED",
+            {"title": payload.title, "description": payload.description, "source": "ui", "target": "backend"},
+            source="ui",
+            target="backend",
+        )
         await hub.broadcast_json({"event": "GOAL_CREATED", "goal_id": goal_id})
         return goal
 
@@ -258,8 +339,10 @@ def create_api_app() -> Any:
         except Exception as exc:
             append_event(goal_id, "LLM_REQUEST_FAILED", {"error": str(exc)}, source="backend", target="ui")
             await hub.broadcast_json({"event": "LLM_REQUEST_FAILED", "goal_id": goal_id})
+            _upsert_goal(goal)
             raise HTTPException(status_code=502, detail=f"LLM request failed: {exc}") from exc
 
+        _upsert_goal(goal)
         await hub.broadcast_json({"event": "GOAL_UPDATED", "goal_id": goal_id, "status": goal["status"]})
         return {"goal_id": goal_id, "status": goal["status"], "event_count": len(goal["events"])}
 
