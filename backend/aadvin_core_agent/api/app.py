@@ -84,6 +84,9 @@ def create_api_app() -> Any:
         max_retries_per_task: int = 3
         max_backtracks_per_task: int = 3
 
+    GoalCreateRequest.model_rebuild()
+    RunGoalRequest.model_rebuild()
+
     app = FastAPI(title="AadVin Core Agent")
     app.add_middleware(
         CORSMiddleware,
