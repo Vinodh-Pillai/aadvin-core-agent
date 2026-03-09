@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import uuid
 from datetime import datetime, timezone
 import sqlite3
@@ -270,6 +271,22 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=404, detail="Goal not found")
 
         goal["status"] = "in_progress"
+        append_event(
+            goal_id,
+            "GOAL_RUN_REQUESTED",
+            {
+                "provider": payload.provider_type,
+                "model": payload.model_name,
+                "timeout": payload.timeout,
+                "execution": {
+                    "max_steps_per_goal": payload.max_steps_per_goal,
+                    "max_retries_per_task": payload.max_retries_per_task,
+                    "max_backtracks_per_task": payload.max_backtracks_per_task,
+                },
+            },
+            source="ui",
+            target="backend",
+        )
         contract_schema = _expected_contract()
         messages = [
             {
@@ -313,7 +330,13 @@ def create_api_app() -> Any:
         await hub.broadcast_json({"event": "LLM_REQUEST_SENT", "goal_id": goal_id})
 
         try:
-            response = await runtime.model_orchestrator.route_request(messages=messages, config=llm_config)
+            mock_response = os.getenv("AADVIN_MOCK_LLM_RESPONSE", "").strip()
+            ci_mode = os.getenv("CI", "").strip().lower() in {"1", "true", "yes"}
+            if mock_response and ci_mode:
+                response = {"content": mock_response, "raw": {"provider": "mock-ci"}}
+                append_event(goal_id, "LLM_RESPONSE_MOCKED", {"enabled": True, "source": "CI"}, source="backend", target="backend")
+            else:
+                response = await runtime.model_orchestrator.route_request(messages=messages, config=llm_config)
             append_event(
                 goal_id,
                 "LLM_RESPONSE_RECEIVED",

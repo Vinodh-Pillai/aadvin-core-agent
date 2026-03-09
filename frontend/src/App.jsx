@@ -32,7 +32,8 @@ function createGoal(id, title, description, createdAt) {
     pendingReview: null,
     events: [`[${stamp}] Goal created`, `[${stamp}] Waiting for planner and LLM response`],
     activity: [],
-    stepCount: 0
+    stepCount: 0,
+    currentProcess: 'Goal created; waiting for planner'
   };
 }
 
@@ -90,7 +91,10 @@ function buildPlanFromBackend(goal, backendEvents) {
   const command = contract.command || llmResponseEvent?.payload?.raw?.command || llmResponseEvent?.payload?.content || `python backend/main.py --goal \"${goal.title}\"`;
   const commandSafety = contract.command_safety || 'unknown';
   const plan = buildMockPlan(goal);
-  return { ...plan, command, commandSafety, llmRequest: sentEvent?.payload || null, contract, stepIncrement: 1 };
+  const currentProcess = contract.current_task_id
+    ? `${contract.state_classification || 'progressing'} :: ${contract.current_task_id}`
+    : 'Planner response received';
+  return { ...plan, command, commandSafety, llmRequest: sentEvent?.payload || null, contract, stepIncrement: 1, currentProcess };
 }
 
 export default function App() {
@@ -125,6 +129,7 @@ export default function App() {
                 ...(plan.edges || []).filter((edge) => edge.source !== plan.humanNodeId && edge.target !== plan.humanNodeId),
                 { source: `${base.id}-task-2`, target: `${base.id}-task-3` }
               ];
+          const contractEvent = (eventsData.events || []).find((event) => event.event_type === 'CONTRACT_VALID');
           return {
             ...base,
             status: item.status,
@@ -132,6 +137,9 @@ export default function App() {
             edges,
             events: (eventsData.events || []).map((event) => `[${new Date(event.timestamp).toLocaleTimeString()}] ${event.event_type}`),
             stepCount: nextStepCount,
+            currentProcess: contractEvent?.payload?.current_task_id
+              ? `${contractEvent.payload.state_classification || 'progressing'} :: ${contractEvent.payload.current_task_id}`
+              : base.currentProcess,
             pendingReview: requiresReview ? { nodeId: plan.humanNodeId, explanation: `Step budget reached (${nextStepCount}/${settings.maxSteps}). Human approval required to continue.` } : null
           };
         }));
@@ -198,7 +206,7 @@ export default function App() {
   };
 
   const runGoal = async (goal) => {
-    markGoal(goal.id, { status: 'waiting-llm' });
+    markGoal(goal.id, { status: 'waiting-llm', currentProcess: 'Submitting request to backend/LLM' });
 
     const timeoutWindow = settings.llmTimeoutMs;
     const execution = async () => {
@@ -240,7 +248,8 @@ export default function App() {
                 : `Goal requires review before execution.`
             }
           : null,
-        stepCount: nextStepCount
+        stepCount: nextStepCount,
+        currentProcess: requiresReview ? 'Paused at human review gate' : plan.currentProcess
       });
 
       appendGoalEvent(goal.id, `Dynamic DAG generated from ${backendSource} response`);
@@ -356,6 +365,7 @@ export default function App() {
             <span className={`status-pill ${statusTone(selectedGoal.status)}`}>{selectedGoal.status}</span>
             <span>Steps: {selectedGoal.stepCount}/{settings.maxSteps}</span>
           </div>
+          <div className="current-process">Current process: <strong>{selectedGoal.currentProcess}</strong></div>
 
           <h3>Execution Timeline</h3>
           <div className="event-log">{selectedGoal.events.map((entry, index) => <p key={`${selectedGoal.id}-${index}`}>{entry}</p>)}</div>
@@ -413,6 +423,9 @@ export default function App() {
           <label>Max Steps<input type="number" min="1" value={settings.maxSteps} onChange={(event) => setSettings((prev) => ({ ...prev, maxSteps: Number(event.target.value) || prev.maxSteps }))} /></label>
           <label>Max Retries<input type="number" min="0" value={settings.maxRetries} onChange={(event) => setSettings((prev) => ({ ...prev, maxRetries: Number(event.target.value) || prev.maxRetries }))} /></label>
           <label>Max Backtracks<input type="number" min="0" value={settings.maxBacktracks} onChange={(event) => setSettings((prev) => ({ ...prev, maxBacktracks: Number(event.target.value) || prev.maxBacktracks }))} /></label>
+        </div>
+        <div className="settings-actions">
+          <button className="btn" type="button">Save Configuration</button>
         </div>
       </article>
     </section>
