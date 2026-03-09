@@ -1,7 +1,5 @@
 """FastAPI app wiring for runtime APIs and websocket stream."""
 
-from __future__ import annotations
-
 import importlib
 import json
 import os
