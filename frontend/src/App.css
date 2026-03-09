@@ -78,7 +78,6 @@ input, textarea, select, button {
 .status-running { color: #60a5fa; border-color: #60a5fa; }
 .status-progressing { color: #34d399; border-color: #34d399; }
 .status-timedout { color: #fca5a5; border-color: #fca5a5; }
-.status-paused { color: #fcd34d; border-color: #fcd34d; }
 
 .inline-stats { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.5rem; margin-bottom: 0.75rem; }
 .inline-stats span { font-size: 0.8rem; color: #bfdbfe; border: 1px solid rgba(96, 165, 250, 0.32); border-radius: 999px; padding: 0.25rem 0.55rem; }
@@ -89,7 +88,9 @@ input, textarea, select, button {
 .activity-item { border-bottom: 1px solid rgba(96, 165, 250, 0.25); padding-bottom: 0.4rem; margin-bottom: 0.4rem; }
 .activity-item pre { margin: 0; color: #bae6fd; white-space: pre-wrap; }
 
-.review-panel { margin-top: 0.8rem; border: 1px solid rgba(248, 113, 113, 0.5); border-radius: 12px; padding: 0.75rem; background: rgba(80, 20, 20, 0.35); }
+.modal-backdrop { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(2, 6, 23, 0.6); }
+.modal { width: min(760px, calc(100vw - 2rem)); }
+.modal-actions { margin-top: 1rem; display: flex; justify-content: flex-end; }
 
 @media (max-width: 920px) {
   .grid-layout,
