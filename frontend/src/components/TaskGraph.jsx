@@ -1,32 +1,66 @@
-import React, { useCallback } from 'react';
-import ReactFlow from 'reactflow';
+import React, { useCallback, useMemo } from 'react';
+import ReactFlow, { Background, Controls, MiniMap } from 'reactflow';
 import 'reactflow/dist/style.css';
 
 const placeholderNodes = [
   {
     id: 'waiting',
-    position: { x: 80, y: 80 },
     data: { label: 'Awaiting LLM DAG response' },
     style: { background: '#0f172a', color: '#fff', border: '1px solid #60a5fa' }
   }
 ];
 
-function withPositions(nodes) {
+function layoutNodes(nodes, edges) {
   const source = nodes && nodes.length > 0 ? nodes : placeholderNodes;
-  return source.map((node, index) => ({
-    id: node.id,
-    data: { label: node.label || node.data?.label || node.id },
-    position: node.position || { x: 40 + index * 180, y: 20 + (index % 2) * 120 },
-    style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa' },
-    meta: node.meta
-  }));
+  const incomingCount = new Map();
+  const adjacency = new Map();
+
+  source.forEach((node) => {
+    incomingCount.set(node.id, 0);
+    adjacency.set(node.id, []);
+  });
+
+  (edges || []).forEach((edge) => {
+    if (incomingCount.has(edge.target)) incomingCount.set(edge.target, (incomingCount.get(edge.target) || 0) + 1);
+    if (adjacency.has(edge.source)) adjacency.get(edge.source).push(edge.target);
+  });
+
+  const queue = source.filter((node) => (incomingCount.get(node.id) || 0) === 0).map((node) => node.id);
+  const levels = new Map();
+  queue.forEach((id) => levels.set(id, 0));
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    const level = levels.get(current) || 0;
+    (adjacency.get(current) || []).forEach((target) => {
+      incomingCount.set(target, (incomingCount.get(target) || 0) - 1);
+      levels.set(target, Math.max(levels.get(target) || 0, level + 1));
+      if ((incomingCount.get(target) || 0) === 0) queue.push(target);
+    });
+  }
+
+  const laneOffsets = new Map();
+  return source.map((node) => {
+    const level = levels.get(node.id) || 0;
+    const lane = laneOffsets.get(level) || 0;
+    laneOffsets.set(level, lane + 1);
+    return {
+      id: node.id,
+      data: { label: node.label || node.data?.label || node.id },
+      position: node.position || { x: 80 + level * 260, y: 20 + lane * 120 },
+      style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa', padding: 6, width: 220 },
+      meta: node.meta
+    };
+  });
 }
 
 function withEdgeIds(edges) {
   return (edges || []).map((edge, index) => ({
-    id: edge.id || `e-${index}`,
+    id: edge.id || `e-${edge.source}-${edge.target}-${index}`,
     source: edge.source,
-    target: edge.target
+    target: edge.target,
+    animated: true,
+    style: { stroke: '#60a5fa' }
   }));
 }
 
@@ -38,9 +72,16 @@ export default function TaskGraph({ nodes, edges, onNodeClick }) {
     [onNodeClick]
   );
 
+  const renderedNodes = useMemo(() => layoutNodes(nodes, edges), [nodes, edges]);
+  const renderedEdges = useMemo(() => withEdgeIds(edges), [edges]);
+
   return (
-    <div style={{ height: 300, borderRadius: 12, overflow: 'hidden' }}>
-      <ReactFlow nodes={withPositions(nodes)} edges={withEdgeIds(edges)} fitView onNodeClick={handleNodeClick} />
+    <div style={{ height: 360, borderRadius: 12, overflow: 'hidden' }}>
+      <ReactFlow nodes={renderedNodes} edges={renderedEdges} fitView onNodeClick={handleNodeClick}>
+        <MiniMap />
+        <Controls />
+        <Background gap={24} color="#1e3a8a" />
+      </ReactFlow>
     </div>
   );
 }

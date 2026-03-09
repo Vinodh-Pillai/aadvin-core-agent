@@ -12,7 +12,7 @@ const initialSettings = {
   maxRetries: 3,
   maxBacktracks: 2,
   llmTimeoutMs: 300000,
-  useMockLlm: true
+  useMockLlm: false
 };
 
 const navItems = [
@@ -38,7 +38,8 @@ function createGoal(title, description) {
     edges: [],
     pendingReview: null,
     events: [`[${stamp}] Goal created`, `[${stamp}] Waiting for planner and LLM response`],
-    activity: []
+    activity: [],
+    stepCount: 0
   };
 }
 
@@ -90,9 +91,13 @@ function buildMockPlan(goal) {
 
 function buildPlanFromBackend(goal, backendEvents) {
   const llmResponseEvent = backendEvents.find((event) => event.event_type === 'LLM_RESPONSE_RECEIVED');
-  const llmCommand = llmResponseEvent?.payload?.raw?.command || llmResponseEvent?.payload?.content || `python backend/main.py --goal \"${goal.title}\"`;
+  const contractEvent = backendEvents.find((event) => event.event_type === 'CONTRACT_VALID');
+  const sentEvent = backendEvents.find((event) => event.event_type === 'LLM_REQUEST_SENT');
+  const contract = contractEvent?.payload || {};
+  const command = contract.command || llmResponseEvent?.payload?.raw?.command || llmResponseEvent?.payload?.content || `python backend/main.py --goal \"${goal.title}\"`;
+  const commandSafety = contract.command_safety || 'unknown';
   const plan = buildMockPlan(goal);
-  return { ...plan, command: llmCommand };
+  return { ...plan, command, commandSafety, llmRequest: sentEvent?.payload || null, contract, stepIncrement: 1 };
 }
 
 export default function App() {
@@ -131,16 +136,17 @@ export default function App() {
     const created = await createRes.json();
 
     const responseFormat = {
-      state_classification: 'initial|progressing|blocked|completed',
+      state_classification: 'progressing|blocked|retrying|backtracking|requires_human_review|completed',
       current_task_id: 'string',
       command: 'string',
-      command_safety: 'safe|needs_review|dangerous',
-      task_status: 'pending|running|completed|failed',
-      goal_status: 'pending|in_progress|completed|failed'
+      command_safety: 'safe|caution|dangerous|unknown',
+      task_status: 'pending|ready|in_progress|blocked|retrying|backtracking|completed|failed',
+      goal_status: 'active|requires_human_review|completed|failed'
     };
 
     const goalPrompt = `Title: ${goal.title}\nDescription: ${goal.description}\nReturn strict JSON in this schema: ${JSON.stringify(responseFormat)}`;
-    addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Planner request sent to backend/LLM', { goalPrompt, responseFormat }));
+    const curlPreview = `curl -X POST ${settings.apiBaseUrl}/api/goals/${created.goal_id}/run -H "Content-Type: application/json" -d '${JSON.stringify({ goal_prompt: goalPrompt, provider_type: settings.provider, endpoint_url: settings.endpoint, model_name: settings.model, timeout: Math.floor(settings.llmTimeoutMs / 1000), max_steps_per_goal: settings.maxSteps, max_retries_per_task: settings.maxRetries, max_backtracks_per_task: settings.maxBacktracks })}'`;
+    addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Planner request sent to backend/LLM with explicit contract', { goalPrompt, responseFormat, curl: curlPreview }));
 
     const runRes = await fetch(`${settings.apiBaseUrl}/api/goals/${created.goal_id}/run`, {
       method: 'POST',
@@ -174,16 +180,16 @@ export default function App() {
       if (settings.useMockLlm) {
         await new Promise((resolve) => setTimeout(resolve, 1200));
         const plan = buildMockPlan(goal);
-        addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Planner request sent to LLM (mock)', {
+        addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Testing-only mock planner request', {
           title: goal.title,
           description: goal.description,
           response_format: 'LLMExecutionResponse + DAG metadata'
         }));
-        addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'response', 'Mock LLM response received', {
+        addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'response', 'Testing-only mock planner response', {
           command: plan.command,
           tasks: plan.tasks
         }));
-        return { plan, backendSource: 'mock' };
+        return { plan: { ...plan, stepIncrement: 1 }, backendSource: 'mock' };
       }
 
       const backendData = await sendGoalToBackend(goal);
@@ -203,19 +209,37 @@ export default function App() {
       const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), timeoutWindow));
       const { plan, backendSource } = await Promise.race([execution(), timeoutPromise]);
 
+      const nextStepCount = (goal.stepCount || 0) + (plan.stepIncrement || 1);
+      const thresholdReached = nextStepCount >= settings.maxSteps;
+      const requiresReview = settings.approvalMode === 'confirm' || thresholdReached || plan.contract?.goal_status === 'requires_human_review';
+      const nodes = requiresReview ? plan.nodes : (plan.nodes || []).filter((node) => node.id !== plan.humanNodeId);
+      const edges = requiresReview
+        ? plan.edges
+        : [
+            ...(plan.edges || []).filter((edge) => edge.source !== plan.humanNodeId && edge.target !== plan.humanNodeId),
+            { source: `${goal.id}-task-2`, target: `${goal.id}-task-3` }
+          ];
       markGoal(goal.id, {
-        status: 'paused-human-review',
-        nodes: plan.nodes,
-        edges: plan.edges,
-        pendingReview: {
-          nodeId: plan.humanNodeId,
-          explanation: 'Review command before continuing execution.'
-        }
+        status: requiresReview ? 'paused-human-review' : 'progressing',
+        nodes,
+        edges,
+        pendingReview: requiresReview
+          ? {
+              nodeId: plan.humanNodeId,
+              explanation: thresholdReached
+                ? `Step budget reached (${nextStepCount}/${settings.maxSteps}). Human approval required to continue.`
+                : `Goal requires review before execution.`
+            }
+          : null,
+        stepCount: nextStepCount
       });
 
       appendGoalEvent(goal.id, `Dynamic DAG generated from ${backendSource} response`);
-      appendGoalEvent(goal.id, `Execution paused at Human Review node`);
-      addActivity(goal.id, createActivityEntry(goal.id, 'Backend', 'request', 'Execution paused awaiting human decision', { command: plan.command }));
+      appendGoalEvent(goal.id, requiresReview ? 'Execution paused at Human Review node' : 'DAG execution started automatically (no human approval required)');
+      addActivity(goal.id, createActivityEntry(goal.id, 'Backend', 'request', requiresReview ? 'Execution paused awaiting human decision' : 'Execution started without human approval', { command: plan.command, commandSafety: plan.commandSafety, stepCount: nextStepCount, maxSteps: settings.maxSteps }));
+      if (plan.llmRequest) {
+        addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Provider request payload (curl included)', plan.llmRequest));
+      }
     } catch (error) {
       const timedOut = String(error.message || '').includes('timeout');
       markGoal(goal.id, { status: timedOut ? 'timed-out' : 'failed' });
@@ -257,6 +281,7 @@ export default function App() {
     markGoal(selectedGoal.id, {
       status: approved ? 'progressing' : 'rejected',
       pendingReview: null,
+      stepCount: approved ? 0 : selectedGoal.stepCount,
       nodes: (selectedGoal.nodes || []).map((node) =>
         node.id === selectedGoal.pendingReview?.nodeId
           ? {
@@ -272,7 +297,7 @@ export default function App() {
       )
     });
 
-    appendGoalEvent(selectedGoal.id, approved ? 'Human approved and resumed execution' : 'Human rejected execution');
+    appendGoalEvent(selectedGoal.id, approved ? 'Human approved and resumed execution (step counter reset to 0)' : 'Human rejected execution');
     addActivity(
       selectedGoal.id,
       createActivityEntry(selectedGoal.id, 'Backend', 'response', approved ? 'Human approved execution' : 'Human rejected execution', {
@@ -301,6 +326,7 @@ export default function App() {
             <span>Goal ID: {selectedGoal.id}</span>
             <span>Created: {selectedGoal.createdAt}</span>
             <span className={`status-pill ${statusTone(selectedGoal.status)}`}>{selectedGoal.status}</span>
+            <span>Steps: {selectedGoal.stepCount}/{settings.maxSteps}</span>
           </div>
 
           <h3>Execution Timeline</h3>
