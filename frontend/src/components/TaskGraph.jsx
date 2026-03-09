@@ -47,8 +47,8 @@ function layoutNodes(nodes, edges) {
     return {
       id: node.id,
       data: { label: node.label || node.data?.label || node.id },
-      position: node.position || { x: 80 + lane * 260, y: 20 + level * 140 },
-      style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa', padding: 6, width: 220 },
+      position: node.position || { x: 40 + lane * 220, y: 16 + level * 110 },
+      style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa', padding: 4, width: 180 },
       sourcePosition: Position.Bottom,
       targetPosition: Position.Top,
       meta: node.meta
@@ -78,11 +78,11 @@ export default function TaskGraph({ nodes, edges, onNodeClick }) {
   const renderedEdges = useMemo(() => withEdgeIds(edges), [edges]);
 
   return (
-    <div style={{ height: 360, borderRadius: 12, overflow: 'hidden' }}>
+    <div style={{ height: 320, borderRadius: 10, overflow: 'hidden' }}>
       <ReactFlow nodes={renderedNodes} edges={renderedEdges} fitView onNodeClick={handleNodeClick}>
-        <MiniMap />
+        <MiniMap pannable zoomable />
         <Controls />
-        <Background gap={24} color="#1e3a8a" />
+        <Background gap={16} color="#1e3a8a" />
       </ReactFlow>
     </div>
   );

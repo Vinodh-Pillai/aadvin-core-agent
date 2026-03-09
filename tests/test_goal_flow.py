@@ -76,12 +76,74 @@ class GoalFlowTests(unittest.TestCase):
                 events_payload = asyncio.run(get_events_endpoint(goal_id))
                 event_types = [evt["event_type"] for evt in events_payload["events"]]
                 self.assertIn("GOAL_CREATED", event_types)
+                self.assertIn("GOAL_RUN_REQUESTED", event_types)
                 self.assertIn("LLM_REQUEST_SENT", event_types)
                 self.assertIn("LLM_RESPONSE_RECEIVED", event_types)
                 self.assertIn("CONTRACT_VALID", event_types)
+
+                llm_request_event = next(evt for evt in events_payload["events"] if evt["event_type"] == "LLM_REQUEST_SENT")
+                self.assertIn("expected_contract", llm_request_event["payload"])
+                self.assertIn("state_classification", llm_request_event["payload"]["expected_contract"])
+                self.assertIn("curl", llm_request_event["payload"])
             finally:
                 os.chdir(prev)
 
+    def test_ci_only_mock_response_is_used_when_ci_true(self):
+        with tempfile.TemporaryDirectory() as td:
+            prev = Path.cwd()
+            prior_ci = os.environ.get("CI")
+            prior_mock = os.environ.get("AADVIN_MOCK_LLM_RESPONSE")
+            os.chdir(td)
+            try:
+                os.environ["CI"] = "true"
+                os.environ["AADVIN_MOCK_LLM_RESPONSE"] = '{"state_classification":"progressing","current_task_id":"task-ci","command":"echo ci","command_safety":"safe","task_status":"in_progress","goal_status":"active"}'
+                app = create_api_app()
+
+                create_goal_endpoint = None
+                run_goal_endpoint = None
+                get_events_endpoint = None
+                for route in app.routes:
+                    if getattr(route, "path", None) == "/api/goals" and "POST" in route.methods:
+                        create_goal_endpoint = route.endpoint
+                    elif getattr(route, "path", None) == "/api/goals/{goal_id}/run":
+                        run_goal_endpoint = route.endpoint
+                    elif getattr(route, "path", None) == "/api/goals/{goal_id}/events":
+                        get_events_endpoint = route.endpoint
+
+                created = asyncio.run(create_goal_endpoint(SimpleNamespace(title="Mock CI", description="CI run")))
+                goal_id = created["goal_id"]
+                run_response = asyncio.run(
+                    run_goal_endpoint(
+                        goal_id,
+                        SimpleNamespace(
+                            goal_prompt="Mock CI",
+                            provider_type="ollama",
+                            endpoint_url="http://localhost:11434",
+                            model_name="mock-model",
+                            api_key=None,
+                            timeout=60,
+                            retry_count=2,
+                            max_steps_per_goal=50,
+                            max_retries_per_task=3,
+                            max_backtracks_per_task=3,
+                        ),
+                    )
+                )
+                self.assertEqual(run_response["status"], "in_progress")
+                events_payload = asyncio.run(get_events_endpoint(goal_id))
+                event_types = [evt["event_type"] for evt in events_payload["events"]]
+                self.assertIn("LLM_RESPONSE_MOCKED", event_types)
+                self.assertIn("CONTRACT_VALID", event_types)
+            finally:
+                if prior_ci is None:
+                    os.environ.pop("CI", None)
+                else:
+                    os.environ["CI"] = prior_ci
+                if prior_mock is None:
+                    os.environ.pop("AADVIN_MOCK_LLM_RESPONSE", None)
+                else:
+                    os.environ["AADVIN_MOCK_LLM_RESPONSE"] = prior_mock
+                os.chdir(prev)
 
 if __name__ == "__main__":
     unittest.main()
