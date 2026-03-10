@@ -50,6 +50,31 @@ def _build_curl(provider_type: str, endpoint_url: str, model_name: str, messages
     )
 
 
+def _normalize_provider_type(provider_type: str) -> str:
+    normalized = provider_type.strip().lower().replace("-", "_")
+    if normalized in {"openai", "openaicompatible", "openai_compatible"}:
+        return "openai_compatible"
+    return normalized
+
+
+def _default_config_payload() -> dict[str, Any]:
+    return {
+        "llm": {
+            "provider_type": "ollama",
+            "endpoint_url": "http://localhost:11434",
+            "model_name": "llama3.1:8b",
+            "api_key": None,
+            "timeout": 60,
+            "retry_count": 2,
+        },
+        "execution": {
+            "max_steps_per_goal": 50,
+            "max_retries_per_task": 3,
+            "max_backtracks_per_task": 3,
+        },
+    }
+
+
 def create_api_app() -> Any:
     try:
         fastapi = importlib.import_module("fastapi")
@@ -73,18 +98,23 @@ def create_api_app() -> Any:
 
     class RunGoalRequest(BaseModel):
         goal_prompt: str
-        provider_type: str = "ollama"
-        endpoint_url: str = "http://localhost:11434"
-        model_name: str = "llama3.1:8b"
+        provider_type: str | None = None
+        endpoint_url: str | None = None
+        model_name: str | None = None
         api_key: str | None = None
-        timeout: int = 60
-        retry_count: int = 2
-        max_steps_per_goal: int = 50
-        max_retries_per_task: int = 3
-        max_backtracks_per_task: int = 3
+        timeout: int | None = None
+        retry_count: int | None = None
+        max_steps_per_goal: int | None = None
+        max_retries_per_task: int | None = None
+        max_backtracks_per_task: int | None = None
+
+    class ConfigUpdateRequest(BaseModel):
+        llm: dict[str, Any]
+        execution: dict[str, Any]
 
     GoalCreateRequest.model_rebuild()
     RunGoalRequest.model_rebuild()
+    ConfigUpdateRequest.model_rebuild()
 
     app = FastAPI(title="AadVin Core Agent")
     app.add_middleware(
@@ -115,6 +145,45 @@ def create_api_app() -> Any:
                 )
                 """
             )
+
+    def _init_config_table() -> None:
+        with _connect_db() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS runtime_config (
+                    config_id INTEGER PRIMARY KEY CHECK (config_id = 1),
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            existing = conn.execute("SELECT payload_json FROM runtime_config WHERE config_id = 1").fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO runtime_config (config_id, payload_json, updated_at) VALUES (1, ?, ?)",
+                    (json.dumps(_default_config_payload()), _utc_now()),
+                )
+
+    def _load_runtime_config() -> dict[str, Any]:
+        with _connect_db() as conn:
+            row = conn.execute("SELECT payload_json FROM runtime_config WHERE config_id = 1").fetchone()
+        if not row:
+            return _default_config_payload()
+        return json.loads(row[0])
+
+    def _save_runtime_config(payload: dict[str, Any]) -> dict[str, Any]:
+        with _connect_db() as conn:
+            conn.execute(
+                """
+                INSERT INTO runtime_config (config_id, payload_json, updated_at)
+                VALUES (1, ?, ?)
+                ON CONFLICT(config_id) DO UPDATE SET
+                  payload_json=excluded.payload_json,
+                  updated_at=excluded.updated_at
+                """,
+                (json.dumps(payload), _utc_now()),
+            )
+        return payload
 
     def _upsert_goal(goal: dict[str, Any]) -> None:
         with _connect_db() as conn:
@@ -159,6 +228,7 @@ def create_api_app() -> Any:
         return loaded
 
     _init_goals_table()
+    _init_config_table()
     goals = _load_goals()
 
     def append_event(goal_id: str, event_type: str, payload: dict[str, Any], *, source: str = "backend", target: str = "backend") -> None:
@@ -184,21 +254,30 @@ def create_api_app() -> Any:
 
     @app.get("/api/config/defaults")
     async def defaults() -> dict:
-        return {
+        return _default_config_payload()
+
+    @app.get("/api/config")
+    async def get_runtime_config() -> dict:
+        return _load_runtime_config()
+
+    @app.put("/api/config")
+    async def update_runtime_config(payload: ConfigUpdateRequest = Body(...)) -> dict:
+        merged = {
             "llm": {
-                "provider_type": "ollama",
-                "endpoint_url": "http://localhost:11434",
-                "model_name": "llama3.1:8b",
-                "api_key": None,
-                "timeout": 60,
-                "retry_count": 2,
+                "provider_type": _normalize_provider_type(str(payload.llm.get("provider_type", "ollama")) or "ollama"),
+                "endpoint_url": str(payload.llm.get("endpoint_url", "http://localhost:11434")).strip() or "http://localhost:11434",
+                "model_name": str(payload.llm.get("model_name", "llama3.1:8b")).strip() or "llama3.1:8b",
+                "api_key": payload.llm.get("api_key"),
+                "timeout": max(1, int(payload.llm.get("timeout", 60))),
+                "retry_count": max(0, int(payload.llm.get("retry_count", 2))),
             },
             "execution": {
-                "max_steps_per_goal": 50,
-                "max_retries_per_task": 3,
-                "max_backtracks_per_task": 3,
+                "max_steps_per_goal": max(1, int(payload.execution.get("max_steps_per_goal", 50))),
+                "max_retries_per_task": max(0, int(payload.execution.get("max_retries_per_task", 3))),
+                "max_backtracks_per_task": max(0, int(payload.execution.get("max_backtracks_per_task", 3))),
             },
         }
+        return _save_runtime_config(merged)
 
     @app.get("/api/goals")
     async def list_goals() -> dict:
@@ -268,18 +347,29 @@ def create_api_app() -> Any:
         if not goal:
             raise HTTPException(status_code=404, detail="Goal not found")
 
+        runtime_config = _load_runtime_config()
+        resolved_provider = _normalize_provider_type(payload.provider_type or runtime_config["llm"]["provider_type"])
+        resolved_endpoint = payload.endpoint_url or runtime_config["llm"]["endpoint_url"]
+        resolved_model = payload.model_name or runtime_config["llm"]["model_name"]
+        resolved_api_key = payload.api_key if payload.api_key is not None else runtime_config["llm"].get("api_key")
+        resolved_timeout = payload.timeout if payload.timeout is not None else int(runtime_config["llm"]["timeout"])
+        resolved_retry_count = payload.retry_count if payload.retry_count is not None else int(runtime_config["llm"]["retry_count"])
+        resolved_max_steps = payload.max_steps_per_goal if payload.max_steps_per_goal is not None else int(runtime_config["execution"]["max_steps_per_goal"])
+        resolved_max_retries = payload.max_retries_per_task if payload.max_retries_per_task is not None else int(runtime_config["execution"]["max_retries_per_task"])
+        resolved_max_backtracks = payload.max_backtracks_per_task if payload.max_backtracks_per_task is not None else int(runtime_config["execution"]["max_backtracks_per_task"])
+
         goal["status"] = "in_progress"
         append_event(
             goal_id,
             "GOAL_RUN_REQUESTED",
             {
-                "provider": payload.provider_type,
-                "model": payload.model_name,
-                "timeout": payload.timeout,
+                "provider": resolved_provider,
+                "model": resolved_model,
+                "timeout": resolved_timeout,
                 "execution": {
-                    "max_steps_per_goal": payload.max_steps_per_goal,
-                    "max_retries_per_task": payload.max_retries_per_task,
-                    "max_backtracks_per_task": payload.max_backtracks_per_task,
+                    "max_steps_per_goal": resolved_max_steps,
+                    "max_retries_per_task": resolved_max_retries,
+                    "max_backtracks_per_task": resolved_max_backtracks,
                 },
             },
             source="ui",
@@ -298,27 +388,27 @@ def create_api_app() -> Any:
         ]
 
         llm_config = LLMProviderConfig(
-            provider_type=payload.provider_type,
-            endpoint_url=payload.endpoint_url,
-            model_name=payload.model_name,
-            api_key=payload.api_key,
-            timeout=payload.timeout,
-            retry_count=payload.retry_count,
+            provider_type=resolved_provider,
+            endpoint_url=resolved_endpoint,
+            model_name=resolved_model,
+            api_key=resolved_api_key,
+            timeout=resolved_timeout,
+            retry_count=resolved_retry_count,
         )
         _ = ExecutionConfig(
-            max_steps_per_goal=payload.max_steps_per_goal,
-            max_retries_per_task=payload.max_retries_per_task,
-            max_backtracks_per_task=payload.max_backtracks_per_task,
+            max_steps_per_goal=resolved_max_steps,
+            max_retries_per_task=resolved_max_retries,
+            max_backtracks_per_task=resolved_max_backtracks,
         )
 
-        request_curl = _build_curl(payload.provider_type, payload.endpoint_url, payload.model_name, messages, payload.api_key)
+        request_curl = _build_curl(resolved_provider, resolved_endpoint, resolved_model, messages, resolved_api_key)
         append_event(
             goal_id,
             "LLM_REQUEST_SENT",
             {
                 "messages": messages,
-                "model": payload.model_name,
-                "provider": payload.provider_type,
+                "model": resolved_model,
+                "provider": resolved_provider,
                 "expected_contract": contract_schema,
                 "curl": request_curl,
             },
