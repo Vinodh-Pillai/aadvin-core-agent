@@ -29,7 +29,11 @@ class GoalFlowTests(unittest.TestCase):
                             list_goals_endpoint = route.endpoint
                     elif getattr(route, "path", None) == "/api/goals/{goal_id}/run":
                         run_goal_endpoint = route.endpoint
-                        runtime = route.endpoint.__closure__[5].cell_contents
+                        for cell in route.endpoint.__closure__ or []:
+                            candidate = cell.cell_contents
+                            if hasattr(candidate, "model_orchestrator"):
+                                runtime = candidate
+                                break
                     elif getattr(route, "path", None) == "/api/goals/{goal_id}/events":
                         get_events_endpoint = route.endpoint
 
@@ -143,6 +147,105 @@ class GoalFlowTests(unittest.TestCase):
                     os.environ.pop("AADVIN_MOCK_LLM_RESPONSE", None)
                 else:
                     os.environ["AADVIN_MOCK_LLM_RESPONSE"] = prior_mock
+                os.chdir(prev)
+
+    def test_runtime_configuration_can_be_saved_and_applied_to_goal_runs(self):
+        with tempfile.TemporaryDirectory() as td:
+            prev = Path.cwd()
+            os.chdir(td)
+            try:
+                app = create_api_app()
+
+                create_goal_endpoint = None
+                run_goal_endpoint = None
+                get_config_endpoint = None
+                update_config_endpoint = None
+                runtime = None
+                for route in app.routes:
+                    if getattr(route, "path", None) == "/api/goals" and "POST" in route.methods:
+                        create_goal_endpoint = route.endpoint
+                    elif getattr(route, "path", None) == "/api/goals/{goal_id}/run":
+                        run_goal_endpoint = route.endpoint
+                        for cell in route.endpoint.__closure__ or []:
+                            candidate = cell.cell_contents
+                            if hasattr(candidate, "model_orchestrator"):
+                                runtime = candidate
+                                break
+                    elif getattr(route, "path", None) == "/api/config" and "GET" in route.methods:
+                        get_config_endpoint = route.endpoint
+                    elif getattr(route, "path", None) == "/api/config" and "PUT" in route.methods:
+                        update_config_endpoint = route.endpoint
+
+                self.assertIsNotNone(create_goal_endpoint)
+                self.assertIsNotNone(run_goal_endpoint)
+                self.assertIsNotNone(get_config_endpoint)
+                self.assertIsNotNone(update_config_endpoint)
+                self.assertIsNotNone(runtime)
+
+                captured = {}
+
+                async def fake_route_request(*, messages, config):
+                    captured["provider_type"] = config.provider_type
+                    captured["endpoint_url"] = config.endpoint_url
+                    captured["model_name"] = config.model_name
+                    captured["timeout"] = config.timeout
+                    return {
+                        "content": '{"state_classification":"progressing","current_task_id":"task-1","command":"echo hello","command_safety":"safe","task_status":"in_progress","goal_status":"active"}',
+                        "raw": {"provider": "mock"},
+                    }
+
+                runtime.model_orchestrator.route_request = fake_route_request
+
+                updated = asyncio.run(
+                    update_config_endpoint(
+                        SimpleNamespace(
+                            llm={
+                                "provider_type": "openai_compatible",
+                                "endpoint_url": "http://localhost:8080",
+                                "model_name": "gpt-4o-mini",
+                                "api_key": "top-secret",
+                                "timeout": 120,
+                                "retry_count": 1,
+                            },
+                            execution={
+                                "max_steps_per_goal": 33,
+                                "max_retries_per_task": 4,
+                                "max_backtracks_per_task": 5,
+                            },
+                        )
+                    )
+                )
+                self.assertEqual(updated["llm"]["provider_type"], "openai_compatible")
+
+                loaded = asyncio.run(get_config_endpoint())
+                self.assertEqual(loaded["llm"]["endpoint_url"], "http://localhost:8080")
+
+                created = asyncio.run(create_goal_endpoint(SimpleNamespace(title="Persisted config", description="reuse saved runtime config")))
+                goal_id = created["goal_id"]
+
+                asyncio.run(
+                    run_goal_endpoint(
+                        goal_id,
+                        SimpleNamespace(
+                            goal_prompt="run with persisted config",
+                            provider_type=None,
+                            endpoint_url="http://hardcoded-should-not-be-used:9999",
+                            model_name=None,
+                            api_key=None,
+                            timeout=None,
+                            retry_count=None,
+                            max_steps_per_goal=None,
+                            max_retries_per_task=None,
+                            max_backtracks_per_task=None,
+                        ),
+                    )
+                )
+
+                self.assertEqual(captured["provider_type"], "openai_compatible")
+                self.assertTrue(str(captured["endpoint_url"]).startswith("http://localhost:8080"))
+                self.assertEqual(captured["model_name"], "gpt-4o-mini")
+                self.assertEqual(captured["timeout"], 120)
+            finally:
                 os.chdir(prev)
 
 if __name__ == "__main__":

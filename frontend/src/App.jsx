@@ -1,11 +1,17 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import TaskGraph from './components/TaskGraph';
+
+const PROVIDER_OPTIONS = [
+  { value: 'ollama', label: 'Ollama' },
+  { value: 'openai_compatible', label: 'OpenAI Compatible' }
+];
 
 const initialSettings = {
   apiBaseUrl: 'http://127.0.0.1:8000',
   provider: 'ollama',
   endpoint: 'http://localhost:11434',
   model: 'llama3.1:8b',
+  apiKey: '',
   approvalMode: 'auto',
   maxSteps: 80,
   maxRetries: 3,
@@ -16,6 +22,41 @@ const initialSettings = {
 
 function nowStamp() {
   return new Date().toLocaleTimeString();
+}
+
+function toBackendConfigPayload(settings) {
+  return {
+    llm: {
+      provider_type: settings.provider,
+      endpoint_url: settings.endpoint,
+      model_name: settings.model,
+      api_key: settings.apiKey || null,
+      timeout: Math.max(1, Math.floor(settings.llmTimeoutMs / 1000)),
+      retry_count: Math.max(0, settings.maxRetries)
+    },
+    execution: {
+      max_steps_per_goal: settings.maxSteps,
+      max_retries_per_task: settings.maxRetries,
+      max_backtracks_per_task: settings.maxBacktracks
+    }
+  };
+}
+
+function fromBackendConfigPayload(apiBaseUrl, payload) {
+  const llm = payload?.llm || {};
+  const execution = payload?.execution || {};
+  return {
+    apiBaseUrl,
+    provider: llm.provider_type || 'ollama',
+    endpoint: llm.endpoint_url || 'http://localhost:11434',
+    model: llm.model_name || 'llama3.1:8b',
+    apiKey: llm.api_key || '',
+    approvalMode: 'auto',
+    maxSteps: Number(execution.max_steps_per_goal) || 80,
+    maxRetries: Number(execution.max_retries_per_task) || 3,
+    maxBacktracks: Number(execution.max_backtracks_per_task) || 2,
+    llmTimeoutMs: (Number(llm.timeout) || 60) * 1000
+  };
 }
 
 function createGoal(id, title, description, createdAt) {
@@ -106,8 +147,27 @@ export default function App() {
   const [selectedGoalId, setSelectedGoalId] = useState(null);
   const [homeError, setHomeError] = useState('');
   const [settingsNotice, setSettingsNotice] = useState('');
+  const configLoadedRef = useRef(false);
 
   const selectedGoal = useMemo(() => goals.find((goal) => goal.id === selectedGoalId) ?? null, [goals, selectedGoalId]);
+
+  useEffect(() => {
+    if (configLoadedRef.current) return;
+    configLoadedRef.current = true;
+
+    const loadRuntimeConfig = async () => {
+      try {
+        const configRes = await fetch(`${initialSettings.apiBaseUrl}/api/config`);
+        if (!configRes.ok) throw new Error(`config status ${configRes.status}`);
+        const configPayload = await configRes.json();
+        setSettings(fromBackendConfigPayload(initialSettings.apiBaseUrl, configPayload));
+      } catch (_error) {
+        setSettingsNotice('Using local defaults. Backend configuration API unavailable.');
+      }
+    };
+
+    loadRuntimeConfig();
+  }, []);
 
   useEffect(() => {
     const loadGoals = async () => {
@@ -179,22 +239,24 @@ export default function App() {
     };
 
     const goalPrompt = `Title: ${goal.title}\nDescription: ${goal.description}\nReturn strict JSON in this schema: ${JSON.stringify(responseFormat)}`;
-    const curlPreview = `curl -X POST ${settings.apiBaseUrl}/api/goals/${goal.backendId}/run -H "Content-Type: application/json" -d '${JSON.stringify({ goal_prompt: goalPrompt, provider_type: settings.provider, endpoint_url: settings.endpoint, model_name: settings.model, timeout: Math.floor(settings.llmTimeoutMs / 1000), max_steps_per_goal: settings.maxSteps, max_retries_per_task: settings.maxRetries, max_backtracks_per_task: settings.maxBacktracks })}'`;
+    const runPayload = {
+      goal_prompt: goalPrompt,
+      provider_type: settings.provider,
+      endpoint_url: settings.endpoint,
+      model_name: settings.model,
+      timeout: Math.floor(settings.llmTimeoutMs / 1000),
+      max_steps_per_goal: settings.maxSteps,
+      max_retries_per_task: settings.maxRetries,
+      max_backtracks_per_task: settings.maxBacktracks,
+      ...(settings.provider === 'openai_compatible' && settings.apiKey ? { api_key: settings.apiKey } : {})
+    };
+    const curlPreview = `curl -X POST ${settings.apiBaseUrl}/api/goals/${goal.backendId}/run -H "Content-Type: application/json" -d '${JSON.stringify(runPayload)}'`;
     addActivity(goal.id, createActivityEntry(goal.id, 'LLM', 'request', 'Planner request sent to backend/LLM with explicit contract', { goalPrompt, responseFormat, curl: curlPreview }));
 
     const runRes = await fetch(`${settings.apiBaseUrl}/api/goals/${goal.backendId}/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        goal_prompt: goalPrompt,
-        provider_type: settings.provider,
-        endpoint_url: settings.endpoint,
-        model_name: settings.model,
-        timeout: Math.floor(settings.llmTimeoutMs / 1000),
-        max_steps_per_goal: settings.maxSteps,
-        max_retries_per_task: settings.maxRetries,
-        max_backtracks_per_task: settings.maxBacktracks
-      })
+      body: JSON.stringify(runPayload)
     });
 
     if (!runRes.ok) throw new Error(`Goal run failed: ${runRes.status}`);
@@ -404,8 +466,18 @@ export default function App() {
     );
   };
 
-  const handleSaveConfiguration = () => {
-    setSettingsNotice(`Configuration saved at ${nowStamp()}`);
+  const handleSaveConfiguration = async () => {
+    try {
+      const response = await fetch(`${settings.apiBaseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(toBackendConfigPayload(settings))
+      });
+      if (!response.ok) throw new Error(`status ${response.status}`);
+      setSettingsNotice(`Configuration saved at ${nowStamp()}`);
+    } catch (error) {
+      setSettingsNotice(`Save failed: ${error.message}`);
+    }
   };
 
   const renderSettings = () => (
@@ -415,9 +487,18 @@ export default function App() {
         <p className="muted">Configure API endpoint, model provider, and safety limits for new goal runs.</p>
         <div className="settings-grid">
           <label>API Base URL<input value={settings.apiBaseUrl} onChange={(event) => setSettings((prev) => ({ ...prev, apiBaseUrl: event.target.value }))} /></label>
-          <label>Provider<input value={settings.provider} onChange={(event) => setSettings((prev) => ({ ...prev, provider: event.target.value }))} /></label>
+          <label>Provider
+            <select value={settings.provider} onChange={(event) => setSettings((prev) => ({ ...prev, provider: event.target.value }))}>
+              {PROVIDER_OPTIONS.map((provider) => (
+                <option key={provider.value} value={provider.value}>{provider.label}</option>
+              ))}
+            </select>
+          </label>
           <label>Endpoint URL<input value={settings.endpoint} onChange={(event) => setSettings((prev) => ({ ...prev, endpoint: event.target.value }))} /></label>
           <label>Model<input value={settings.model} onChange={(event) => setSettings((prev) => ({ ...prev, model: event.target.value }))} /></label>
+          {settings.provider === 'openai_compatible' && (
+            <label>API Key<input type="password" value={settings.apiKey} onChange={(event) => setSettings((prev) => ({ ...prev, apiKey: event.target.value }))} placeholder="Optional bearer token" /></label>
+          )}
           <label>Approval Mode
             <select value={settings.approvalMode} onChange={(event) => setSettings((prev) => ({ ...prev, approvalMode: event.target.value }))}>
               <option value="auto">auto</option>
