@@ -29,6 +29,15 @@
 - `frontend/` — React + Tauri dashboard shell
 - `docs/` — architecture and phased build notes
 
+## Runtime configuration requirements
+
+- Configuration is persisted in backend storage (`/api/config`) and reloaded by the UI on startup.
+- Provider selection in the UI is a dropdown with provider-specific request formatting:
+  - `ollama` uses `POST /api/chat` payload (`model`, `messages`, `stream: false`).
+  - `openai-compatible` uses `POST /v1/chat/completions` payload (`model`, `messages`, `temperature: 0`) and optional bearer token.
+- Goal runs must use saved configuration values when run payload fields are omitted.
+- Goal detail DAG layout must remain stable between re-renders for the same data.
+
 ## Run Backend
 
 ```bash

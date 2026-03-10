@@ -11,7 +11,7 @@ const placeholderNodes = [
 ];
 
 function layoutNodes(nodes, edges) {
-  const source = nodes && nodes.length > 0 ? nodes : placeholderNodes;
+  const source = nodes && nodes.length > 0 ? [...nodes].sort((a, b) => String(a.id).localeCompare(String(b.id))) : placeholderNodes;
   const incomingCount = new Map();
   const adjacency = new Map();
 
@@ -25,14 +25,17 @@ function layoutNodes(nodes, edges) {
     if (adjacency.has(edge.source)) adjacency.get(edge.source).push(edge.target);
   });
 
-  const queue = source.filter((node) => (incomingCount.get(node.id) || 0) === 0).map((node) => node.id);
+  const queue = source
+    .filter((node) => (incomingCount.get(node.id) || 0) === 0)
+    .map((node) => node.id)
+    .sort((a, b) => String(a).localeCompare(String(b)));
   const levels = new Map();
   queue.forEach((id) => levels.set(id, 0));
 
   while (queue.length > 0) {
     const current = queue.shift();
     const level = levels.get(current) || 0;
-    (adjacency.get(current) || []).forEach((target) => {
+    (adjacency.get(current) || []).sort((a, b) => String(a).localeCompare(String(b))).forEach((target) => {
       incomingCount.set(target, (incomingCount.get(target) || 0) - 1);
       levels.set(target, Math.max(levels.get(target) || 0, level + 1));
       if ((incomingCount.get(target) || 0) === 0) queue.push(target);
@@ -79,7 +82,15 @@ export default function TaskGraph({ nodes, edges, onNodeClick }) {
 
   return (
     <div style={{ height: 320, borderRadius: 10, overflow: 'hidden' }}>
-      <ReactFlow nodes={renderedNodes} edges={renderedEdges} fitView onNodeClick={handleNodeClick}>
+      <ReactFlow
+        nodes={renderedNodes}
+        edges={renderedEdges}
+        fitView
+        nodesDraggable={false}
+        nodesConnectable={false}
+        elementsSelectable
+        onNodeClick={handleNodeClick}
+      >
         <MiniMap pannable zoomable />
         <Controls />
         <Background gap={16} color="#1e3a8a" />
