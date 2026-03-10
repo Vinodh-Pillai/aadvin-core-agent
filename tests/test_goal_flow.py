@@ -229,7 +229,7 @@ class GoalFlowTests(unittest.TestCase):
                         SimpleNamespace(
                             goal_prompt="run with persisted config",
                             provider_type=None,
-                            endpoint_url="http://hardcoded-should-not-be-used:9999",
+                            endpoint_url=None,
                             model_name=None,
                             api_key=None,
                             timeout=None,

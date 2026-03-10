@@ -349,7 +349,7 @@ def create_api_app() -> Any:
 
         runtime_config = _load_runtime_config()
         resolved_provider = _normalize_provider_type(payload.provider_type or runtime_config["llm"]["provider_type"])
-        resolved_endpoint = runtime_config["llm"]["endpoint_url"]
+        resolved_endpoint = payload.endpoint_url or runtime_config["llm"]["endpoint_url"]
         resolved_model = payload.model_name or runtime_config["llm"]["model_name"]
         resolved_api_key = payload.api_key if payload.api_key is not None else runtime_config["llm"].get("api_key")
         resolved_timeout = payload.timeout if payload.timeout is not None else int(runtime_config["llm"]["timeout"])
