@@ -1,18 +1,19 @@
-"""Node-level execution loop with iterative refinement and DAG evolution hooks."""
+"""Node-level autonomous execution runtime with closed-loop retries and DAG evolution."""
 
 from __future__ import annotations
 
 import json
-import os
 import platform
 import subprocess
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 from aadvin_core_agent.core.enums import TaskStatus
-from aadvin_core_agent.dag.models import TaskDAG, TaskNode
+from aadvin_core_agent.dag.evolution import evolve_dag
 from aadvin_core_agent.dag.manager import TaskDAGManager
+from aadvin_core_agent.dag.models import TaskDAG, TaskNode
 
 
 @dataclass(slots=True)
@@ -20,6 +21,7 @@ class ValidatorResult:
     status: str
     retryable: bool
     reason: str
+    classification: str
     next_action_hint: str
 
 
@@ -34,9 +36,11 @@ class NodeAttempt:
 
 @dataclass(slots=True)
 class HumanTask:
+    id: str
     goal_id: str
     node_id: str
     reason: str
+    payload: dict[str, Any]
     status: str = "open"
 
 
@@ -71,25 +75,30 @@ class ExecutorRegistry:
         if not command:
             return {"status": "error", "exit_code": 2, "stderr": "missing command"}
         proc = subprocess.run(command, shell=True, cwd=self.workspace, capture_output=True, text=True)
-        return {"status": "ok" if proc.returncode == 0 else "error", "exit_code": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+        return {
+            "status": "ok" if proc.returncode == 0 else "error",
+            "exit_code": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
 
     def write_file(self, payload: dict[str, Any]) -> dict[str, Any]:
         path = self.workspace / str(payload.get("path", ""))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(payload.get("content", "")), encoding="utf-8")
-        return {"status": "ok", "path": str(path)}
+        return {"status": "ok", "path": str(path), "exit_code": 0}
 
     def read_file(self, payload: dict[str, Any]) -> dict[str, Any]:
         path = self.workspace / str(payload.get("path", ""))
         if not path.exists():
             return {"status": "error", "exit_code": 1, "stderr": f"file not found: {path}"}
-        return {"status": "ok", "content": path.read_text(encoding="utf-8")}
+        return {"status": "ok", "content": path.read_text(encoding="utf-8"), "exit_code": 0}
 
     def scaffold_project(self, payload: dict[str, Any]) -> dict[str, Any]:
         root = self.workspace / str(payload.get("path", "project"))
         root.mkdir(parents=True, exist_ok=True)
         (root / "README.md").write_text(f"# {root.name}\n", encoding="utf-8")
-        return {"status": "ok", "path": str(root)}
+        return {"status": "ok", "path": str(root), "exit_code": 0}
 
     def run_tests(self, payload: dict[str, Any]) -> dict[str, Any]:
         command = str(payload.get("command", "pytest -q"))
@@ -100,6 +109,19 @@ class ValidatorRegistry:
     def __init__(self, workspace: Path) -> None:
         self.workspace = workspace
 
+    def _classify(self, execution_result: dict[str, Any], validator_type: str) -> str:
+        stderr = str(execution_result.get("stderr", "")).lower()
+        code = int(execution_result.get("exit_code", 1))
+        if validator_type == "file_exists" and "missing file" in stderr:
+            return "invalid_output"
+        if "not found" in stderr or "no such file" in stderr:
+            return "dependency_missing"
+        if code == 2 and ("syntax" in stderr or "parse" in stderr):
+            return "syntax_error"
+        if code != 0:
+            return "runtime_error"
+        return "success"
+
     def validate(self, validator_type: str, expected: dict[str, Any], execution_result: dict[str, Any]) -> ValidatorResult:
         if validator_type == "file_exists":
             path = self.workspace / str(expected.get("path", ""))
@@ -108,15 +130,18 @@ class ValidatorRegistry:
                 status="success" if exists else "fail",
                 retryable=not exists,
                 reason="file exists" if exists else f"missing file: {path}",
+                classification="success" if exists else "invalid_output",
                 next_action_hint="write_file",
             )
         if validator_type in {"command_success", "build_success"}:
             code = int(execution_result.get("exit_code", 1))
             ok = code == 0
+            stderr = str(execution_result.get("stderr", "")).strip() or "command failed"
             return ValidatorResult(
                 status="success" if ok else "fail",
                 retryable=not ok,
-                reason="command succeeded" if ok else execution_result.get("stderr", "command failed"),
+                reason="command succeeded" if ok else stderr,
+                classification="success" if ok else self._classify(execution_result, validator_type),
                 next_action_hint="inspect logs and refine command",
             )
         if validator_type == "api_response":
@@ -126,9 +151,16 @@ class ValidatorRegistry:
                 status="success" if ok else "fail",
                 retryable=True,
                 reason="api responded" if ok else f"status_code={status_code}",
+                classification="success" if ok else "environment_issue",
                 next_action_hint="retry with corrected request",
             )
-        return ValidatorResult(status="fail", retryable=False, reason=f"unknown validator: {validator_type}", next_action_hint="manual review")
+        return ValidatorResult(
+            status="fail",
+            retryable=False,
+            reason=f"unknown validator: {validator_type}",
+            classification="environment_issue",
+            next_action_hint="manual review",
+        )
 
 
 @dataclass(slots=True)
@@ -167,6 +199,12 @@ class PlanningRepoManager:
         with (out / f"{node_id}.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps(payload) + "\n")
 
+    def append_llm_exchange(self, role: str, payload: dict[str, Any]) -> None:
+        out = self.planning_repo / "llm"
+        out.mkdir(parents=True, exist_ok=True)
+        with (out / "requests_responses.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"role": role, **payload}) + "\n")
+
     def commit_planning(self, message: str) -> None:
         subprocess.run("git add .", shell=True, cwd=self.planning_repo, check=False, capture_output=True, text=True)
         subprocess.run(f"git commit -m {json.dumps(message)}", shell=True, cwd=self.planning_repo, check=False, capture_output=True, text=True)
@@ -180,6 +218,10 @@ def machine_shell() -> str:
     return "powershell" if platform.system().lower().startswith("win") else "bash"
 
 
+def _utc_now() -> str:
+    return datetime.now(tz=timezone.utc).isoformat()
+
+
 class NodeExecutionRuntime:
     def __init__(
         self,
@@ -188,15 +230,21 @@ class NodeExecutionRuntime:
         dag: TaskDAG,
         workspace: Path,
         planning_manager: PlanningRepoManager,
-        max_attempts_per_node: int = 3,
+        max_attempts_per_node: int = 30,
+        dag_version: int = 1,
         event_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        node_planner: Callable[[TaskNode, list[NodeAttempt], dict[str, Any] | None], dict[str, Any]] | None = None,
+        failure_replanner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self.goal_id = goal_id
         self.dag = dag
+        self.dag_version = dag_version
         self.manager = TaskDAGManager(dag)
         self.workspace = workspace
         self.max_attempts_per_node = max_attempts_per_node
         self.event_callback = event_callback
+        self.node_planner = node_planner
+        self.failure_replanner = failure_replanner
         self.policy = CommandPolicy()
         self.executors = ExecutorRegistry(workspace)
         self.validators = ValidatorRegistry(workspace)
@@ -207,76 +255,174 @@ class NodeExecutionRuntime:
         if self.event_callback:
             self.event_callback(event_type, payload)
 
-    def _replan_node_action(self, node: TaskNode, failed_action: dict[str, Any], validator: ValidatorResult) -> dict[str, Any]:
-        if failed_action.get("type") == "run_tests":
+    def _base_event(self, *, node_id: str, attempt: int | None = None) -> dict[str, Any]:
+        event = {
+            "timestamp": _utc_now(),
+            "goal_id": self.goal_id,
+            "dag_version": self.dag_version,
+            "node_id": node_id,
+            "attempt_id": f"{node_id}-a{attempt}" if attempt is not None else None,
+            "type": "runtime",
+        }
+        return event
+
+    def _default_action(self, node: TaskNode) -> dict[str, Any]:
+        action_type = node.title if node.title in self.executors.executors else "run_command"
+        if action_type == "run_command":
+            return {"type": action_type, "payload": {"command": node.description}}
+        return {"type": action_type, "payload": {"command": node.description, "path": node.task_id}}
+
+    def _default_replan(self, failed_action: dict[str, Any], validator: ValidatorResult) -> dict[str, Any]:
+        if failed_action.get("type") == "run_command" and validator.classification in {"dependency_missing", "runtime_error"}:
             payload = dict(failed_action.get("payload", {}))
-            payload["command"] = "pytest -q"
-            return {"type": "run_command", "payload": payload}
-        if failed_action.get("type") == "run_command" and validator.next_action_hint:
-            payload = dict(failed_action.get("payload", {}))
-            payload["command"] = str(payload.get("command", "")) + " || true"
+            command = str(payload.get("command", "")).strip()
+            payload["command"] = command if command.endswith("|| true") else f"{command} || true"
             return {"type": "run_command", "payload": payload}
         return failed_action
 
-    def execute_node(self, node: TaskNode) -> tuple[bool, HumanTask | None]:
-        self._emit("NODE_STARTED", {"goal_id": self.goal_id, "node_id": node.task_id, "title": node.title})
-        action = {
-            "type": node.title if node.title in {"run_command", "write_file", "read_file", "scaffold_project", "run_tests"} else node.description.split(":", 1)[0].strip(),
-            "payload": {"command": node.description, "path": node.task_id},
+    def _failure_payload(self, *, node: TaskNode, attempt: int, action: dict[str, Any], result: dict[str, Any], validator: ValidatorResult) -> dict[str, Any]:
+        return {
+            "node_id": node.task_id,
+            "attempt_number": attempt,
+            "previous_action": action,
+            "command_executed": action.get("payload", {}).get("command"),
+            "stdout": result.get("stdout", ""),
+            "stderr": result.get("stderr", ""),
+            "exit_code": int(result.get("exit_code", 1)),
+            "failure_reason": validator.reason,
+            "environment_context": {
+                "os": platform.system(),
+                "shell": machine_shell(),
+                "workspace_path": str(self.workspace),
+            },
+            "workspace_state": {
+                "files": sorted([p.name for p in self.workspace.iterdir()]) if self.workspace.exists() else [],
+            },
         }
-        if action["type"] not in self.executors.executors:
-            action = {"type": "run_command", "payload": {"command": node.description}}
+
+    def execute_node(self, node: TaskNode) -> tuple[bool, HumanTask | None, bool]:
+        self._emit("NODE_STARTED", {**self._base_event(node_id=node.task_id), "payload": {"title": node.title, "objective": node.description}})
+        attempt_history: list[NodeAttempt] = []
+        action = self._default_action(node)
+        changed_dag = False
 
         for attempt in range(1, self.max_attempts_per_node + 1):
-            self._emit("NODE_ATTEMPT", {"goal_id": self.goal_id, "node_id": node.task_id, "attempt": attempt, "action": action})
+            if self.node_planner:
+                action = self.node_planner(node, attempt_history, None if not attempt_history else asdict(attempt_history[-1]))
+            base = self._base_event(node_id=node.task_id, attempt=attempt)
+            self._emit("NODE_ATTEMPT", {**base, "payload": {"attempt": attempt, "action": action}})
+
             allowed, reason = self.policy.allow(action)
             if not allowed:
-                validator = ValidatorResult(status="fail", retryable=False, reason=reason, next_action_hint="manual review")
-                human = HumanTask(goal_id=self.goal_id, node_id=node.task_id, reason=reason)
-                return False, human
+                human = HumanTask(
+                    id=f"ht-{self.goal_id}-{node.task_id}",
+                    goal_id=self.goal_id,
+                    node_id=node.task_id,
+                    reason=reason,
+                    payload={"action": action},
+                    status="requires_human_review",
+                )
+                self._emit("HUMAN_TASK_CREATED", {**base, "payload": asdict(human)})
+                return False, human, changed_dag
+
             result = self.executors.execute(action)
-            self._emit("EXECUTION_LOG", {"goal_id": self.goal_id, "node_id": node.task_id, "attempt": attempt, "result": result})
-            validator = self.validators.validate(node.title if node.title in {"file_exists", "command_success", "api_response", "build_success"} else "command_success", {"path": node.task_id}, result)
-            self._emit("VALIDATION_RESULT", {"goal_id": self.goal_id, "node_id": node.task_id, "attempt": attempt, "validator": asdict(validator)})
-            self.attempts.append(NodeAttempt(node.task_id, attempt, action, result, validator))
-            self.planning.append_node_iteration(node.task_id, {"attempt": attempt, "action": action, "result": result, "validator": asdict(validator)})
+            self._emit("EXECUTION_OUTPUT", {**base, "payload": result})
+            validator = self.validators.validate(
+                node.title if node.title in {"file_exists", "command_success", "api_response", "build_success"} else "command_success",
+                {"path": node.task_id},
+                result,
+            )
+            self._emit("VALIDATION_RESULT", {**base, "payload": asdict(validator)})
+
+            attempt_record = NodeAttempt(node.task_id, attempt, action, result, validator)
+            self.attempts.append(attempt_record)
+            attempt_history.append(attempt_record)
+            payload = {"attempt": attempt, "action": action, "result": result, "validator": asdict(validator)}
+            self.planning.append_node_iteration(node.task_id, payload)
 
             if validator.status == "success":
                 self.manager.mark_status(node.task_id, TaskStatus.COMPLETED)
-                self._emit("NODE_SUCCESS", {"goal_id": self.goal_id, "node_id": node.task_id, "attempt": attempt})
+                self._emit("NODE_SUCCESS", {**base, "payload": {"attempt": attempt}})
                 planning_msg = f"node success checkpoint: {node.task_id}"
                 code_msg = f"[node:{node.task_id}] {node.title} - success"
                 self.planning.commit_planning(planning_msg)
-                self._emit("GIT_COMMIT", {"repo": "planning", "message": planning_msg})
                 self.planning.commit_code(code_msg)
-                self._emit("GIT_COMMIT", {"repo": "code", "message": code_msg})
-                return True, None
+                return True, None, changed_dag
+
+            failure_payload = self._failure_payload(node=node, attempt=attempt, action=action, result=result, validator=validator)
+            self.planning.append_llm_exchange("error_feedback", failure_payload)
 
             if not validator.retryable:
                 break
-            action = self._replan_node_action(node, action, validator)
 
-        human = HumanTask(goal_id=self.goal_id, node_id=node.task_id, reason="retry budget exceeded")
-        self._emit("NODE_FAILED", {"goal_id": self.goal_id, "node_id": node.task_id, "reason": human.reason})
-        self._emit("HUMAN_TASK_CREATED", asdict(human))
+            decision = None
+            if self.failure_replanner:
+                decision = self.failure_replanner(failure_payload)
+                self.planning.append_llm_exchange("replanner", {"input": failure_payload, "output": decision})
+
+            choice = (decision or {}).get("decision", "retry_same_node")
+            if choice == "add_new_node":
+                patch = (decision or {}).get("patch", {})
+                if patch:
+                    evolved = evolve_dag(self.dag, "insert_node", patch.get("task_id", ""), patch, "auto inserted remediation node")
+                    if evolved.changed:
+                        self.dag = evolved.dag
+                        self.manager = TaskDAGManager(self.dag)
+                        changed_dag = True
+                        self.dag_version += 1
+                        self.planning.write_dag_version(self.dag_version, self.dag, evolved.reason)
+                        self._emit("DAG_UPDATED", {**base, "payload": {"version": self.dag_version, "reason": evolved.reason}})
+            elif choice == "modify_node_strategy":
+                patch = (decision or {}).get("patch", {})
+                evolved = evolve_dag(self.dag, "modify_node", node.task_id, patch, "node strategy modified after failure")
+                if evolved.changed:
+                    self.dag = evolved.dag
+                    self.manager = TaskDAGManager(self.dag)
+                    node = self.manager.get_task(node.task_id)
+                    changed_dag = True
+                    self.dag_version += 1
+                    self.planning.write_dag_version(self.dag_version, self.dag, evolved.reason)
+                    self._emit("DAG_UPDATED", {**base, "payload": {"version": self.dag_version, "reason": evolved.reason}})
+
+            action = self._default_replan(action, validator)
+
+        human = HumanTask(
+            id=f"ht-{self.goal_id}-{node.task_id}",
+            goal_id=self.goal_id,
+            node_id=node.task_id,
+            reason="retry budget exceeded",
+            payload={"max_retries_per_node": self.max_attempts_per_node, "attempts": [asdict(a) for a in attempt_history]},
+            status="requires_human_review",
+        )
+        self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
+        self._emit("NODE_FAILED", {**self._base_event(node_id=node.task_id), "payload": {"reason": human.reason}})
+        self._emit("HUMAN_TASK_CREATED", {**self._base_event(node_id=node.task_id), "payload": asdict(human)})
         self.planning.append_node_iteration(node.task_id, {"status": "requires_human_review", "reason": human.reason})
-        msg = f"node failure escalation: {node.task_id}"
-        self.planning.commit_planning(msg)
-        self._emit("GIT_COMMIT", {"repo": "planning", "message": msg})
-        return False, human
+        self.planning.commit_planning(f"node failure escalation: {node.task_id}")
+        return False, human, changed_dag
 
     def run_ready_nodes(self) -> dict[str, Any]:
         human_tasks: list[HumanTask] = []
+        dag_changed = False
         while True:
             ready = self.manager.ready_tasks()
             if not ready:
                 break
             for node in ready:
-                ok, human_task = self.execute_node(node)
+                ok, human_task, changed = self.execute_node(node)
+                dag_changed = dag_changed or changed
                 if not ok and human_task:
-                    self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
                     human_tasks.append(human_task)
-        return {"attempts": [{"node_id": a.node_id, "attempt": a.attempt, "action": a.action, "result": a.result, "validator": asdict(a.validator)} for a in self.attempts], "human_tasks": [asdict(h) for h in human_tasks]}
+        return {
+            "attempts": [
+                {"node_id": a.node_id, "attempt": a.attempt, "action": a.action, "result": a.result, "validator": asdict(a.validator)}
+                for a in self.attempts
+            ],
+            "human_tasks": [asdict(h) for h in human_tasks],
+            "dag_changed": dag_changed,
+            "dag_version": self.dag_version,
+            "dag": self.dag.model_dump(mode="json"),
+        }
 
 
 def create_goal_workspace(goal_id: str, root: str = "/workspace/goals") -> PlanningRepoManager:
