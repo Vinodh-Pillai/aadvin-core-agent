@@ -461,6 +461,24 @@ export default function App() {
               </div>
             </div>
           )}
+
+          <h3>DAG Version History</h3>
+          <div className="event-log">
+            {selectedGoal.events.filter((entry) => entry.includes('DAG_UPDATED')).map((entry, idx) => <p key={`dag-${idx}`}>{entry}</p>)}
+            {selectedGoal.events.filter((entry) => entry.includes('DAG_UPDATED')).length === 0 && <p className="empty-state">No DAG updates yet.</p>}
+          </div>
+
+          <h3>Human Task Panel</h3>
+          <div className="event-log">
+            {selectedGoal.events.filter((entry) => entry.includes('HUMAN_TASK_CREATED') || entry.includes('paused-human-review')).map((entry, idx) => <p key={`human-${idx}`}>{entry}</p>)}
+            {selectedGoal.events.filter((entry) => entry.includes('HUMAN_TASK_CREATED') || entry.includes('paused-human-review')).length === 0 && <p className="empty-state">No human tasks.</p>}
+          </div>
+
+          <h3>Git Commit Timeline</h3>
+          <div className="event-log">
+            {selectedGoal.events.filter((entry) => entry.includes('GIT_COMMIT')).map((entry, idx) => <p key={`git-${idx}`}>{entry}</p>)}
+            {selectedGoal.events.filter((entry) => entry.includes('GIT_COMMIT')).length === 0 && <p className="empty-state">No git commits streamed yet.</p>}
+          </div>
         </article>
       </section>
     );
