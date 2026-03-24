@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from aadvin_core_agent.core.enums import TaskStatus
 from aadvin_core_agent.dag.evolution import evolve_dag
 from aadvin_core_agent.dag.manager import TaskDAGManager
 from aadvin_core_agent.dag.models import TaskDAG, TaskNode
+from aadvin_core_agent.execution.repeat_detector import RepeatedCommandDetector
 
 
 @dataclass(slots=True)
@@ -39,16 +41,75 @@ class HumanTask:
     id: str
     goal_id: str
     node_id: str
+    type: str
     reason: str
-    payload: dict[str, Any]
+    suggested_actions: list[str]
+    current_state_snapshot: dict[str, Any]
+    payload: dict[str, Any] = field(default_factory=dict)
     status: str = "open"
 
 
 class CommandPolicy:
-    """Prototype pluggable safety policy (allow-all in prototype mode)."""
+    _invalid_prefixes = ("create ", "build ", "make ")
+    _shell_token_pattern = re.compile(r"[;&|><()`$]")
+    _command_starters = {
+        "python",
+        "pip",
+        "npm",
+        "yarn",
+        "pnpm",
+        "node",
+        "git",
+        "pytest",
+        "echo",
+        "cd",
+        "mkdir",
+        "touch",
+        "cp",
+        "mv",
+        "cat",
+        "ls",
+        "pwd",
+        "curl",
+        "wget",
+        "uv",
+        "poetry",
+        "docker",
+        "bash",
+        "sh",
+        "powershell",
+    }
 
-    def allow(self, _action: dict[str, Any]) -> tuple[bool, str]:
-        return True, "prototype-allow-all"
+    def _looks_like_shell_command(self, command: str) -> bool:
+        stripped = command.strip()
+        if not stripped:
+            return False
+        if self._shell_token_pattern.search(stripped):
+            return True
+        first_token = stripped.split()[0].lower()
+        return first_token in self._command_starters or "/" in first_token or first_token.endswith((".py", ".sh", ".ps1"))
+
+    def allow(self, action: dict[str, Any]) -> tuple[bool, str]:
+        action_type = str(action.get("type", "")).strip()
+        if action_type not in {"run_command", "write_file", "read_file", "scaffold_project", "run_tests"}:
+            return False, f"invalid action type: {action_type}"
+
+        if action_type != "run_command":
+            return True, "valid non-command action"
+
+        command = str(action.get("payload", {}).get("command", "")).strip()
+        normalized = command.lower()
+        if not command:
+            return False, "missing command"
+        if any(normalized.startswith(prefix) for prefix in self._invalid_prefixes):
+            return False, f"natural language command prefix rejected: {command.split()[0]}"
+        if "\n" in command and not all(line.strip() for line in command.splitlines()):
+            return False, "invalid multiline command block"
+        if "\n" in command and not all(self._looks_like_shell_command(line) for line in command.splitlines()):
+            return False, "multiline command contains non-shell natural language"
+        if not self._looks_like_shell_command(command.splitlines()[0]):
+            return False, "command does not look executable"
+        return True, "valid command"
 
 
 class ExecutorRegistry:
@@ -246,6 +307,7 @@ class NodeExecutionRuntime:
         self.node_planner = node_planner
         self.failure_replanner = failure_replanner
         self.policy = CommandPolicy()
+        self.repeat_detector = RepeatedCommandDetector()
         self.executors = ExecutorRegistry(workspace)
         self.validators = ValidatorRegistry(workspace)
         self.planning = planning_manager
@@ -283,8 +345,9 @@ class NodeExecutionRuntime:
     def _failure_payload(self, *, node: TaskNode, attempt: int, action: dict[str, Any], result: dict[str, Any], validator: ValidatorResult) -> dict[str, Any]:
         return {
             "node_id": node.task_id,
-            "attempt_number": attempt,
+            "attempt": attempt,
             "previous_action": action,
+            "command": action.get("payload", {}).get("command"),
             "command_executed": action.get("payload", {}).get("command"),
             "stdout": result.get("stdout", ""),
             "stderr": result.get("stderr", ""),
@@ -318,12 +381,30 @@ class NodeExecutionRuntime:
                     id=f"ht-{self.goal_id}-{node.task_id}",
                     goal_id=self.goal_id,
                     node_id=node.task_id,
+                    type="FIX_COMMAND",
                     reason=reason,
+                    suggested_actions=["Rewrite command into direct shell syntax", "Use a concrete executable tool invocation"],
+                    current_state_snapshot={"attempt": attempt, "action": action},
                     payload={"action": action},
                     status="requires_human_review",
                 )
+                self._emit("VALIDATION_RESULT", {**base, "payload": {"status": "fail", "retryable": True, "reason": reason, "classification": "invalid_command", "next_action_hint": "generate corrected executable command"}})
                 self._emit("HUMAN_TASK_CREATED", {**base, "payload": asdict(human)})
                 return False, human, changed_dag
+
+            command = str(action.get("payload", {}).get("command", ""))
+            if command and self.repeat_detector.is_repeated(command):
+                reason = "repeated command rejected; no-repeat enforcement"
+                self._emit("VALIDATION_RESULT", {**base, "payload": {"status": "fail", "retryable": True, "reason": reason, "classification": "repeated_command", "next_action_hint": "generate different command"}})
+                failure_payload = {
+                    **self._failure_payload(node=node, attempt=attempt, action=action, result={"stdout": "", "stderr": reason, "exit_code": 1}, validator=ValidatorResult(status="fail", retryable=True, reason=reason, classification="repeated_command", next_action_hint="generate different command")),
+                    "failure_classification": "repeated_command",
+                }
+                self.planning.append_llm_exchange("error_feedback", failure_payload)
+                if self.failure_replanner:
+                    decision = self.failure_replanner(failure_payload)
+                    self.planning.append_llm_exchange("replanner", {"input": failure_payload, "output": decision})
+                continue
 
             result = self.executors.execute(action)
             self._emit("EXECUTION_OUTPUT", {**base, "payload": result})
@@ -350,6 +431,7 @@ class NodeExecutionRuntime:
                 return True, None, changed_dag
 
             failure_payload = self._failure_payload(node=node, attempt=attempt, action=action, result=result, validator=validator)
+            failure_payload["failure_classification"] = validator.classification
             self.planning.append_llm_exchange("error_feedback", failure_payload)
 
             if not validator.retryable:
@@ -384,13 +466,19 @@ class NodeExecutionRuntime:
                     self.planning.write_dag_version(self.dag_version, self.dag, evolved.reason)
                     self._emit("DAG_UPDATED", {**base, "payload": {"version": self.dag_version, "reason": evolved.reason}})
 
-            action = self._default_replan(action, validator)
+            if isinstance((decision or {}).get("action"), dict):
+                action = (decision or {}).get("action")
+            else:
+                action = self._default_replan(action, validator)
 
         human = HumanTask(
             id=f"ht-{self.goal_id}-{node.task_id}",
             goal_id=self.goal_id,
             node_id=node.task_id,
+            type="FIX_COMMAND",
             reason="retry budget exceeded",
+            suggested_actions=["Edit command and resume", "Mark dependency to install then resume"],
+            current_state_snapshot={"max_retries_per_node": self.max_attempts_per_node, "attempts": [asdict(a) for a in attempt_history]},
             payload={"max_retries_per_node": self.max_attempts_per_node, "attempts": [asdict(a) for a in attempt_history]},
             status="requires_human_review",
         )

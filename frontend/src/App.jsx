@@ -11,28 +11,35 @@ function statusClass(status) {
   return 'status-queued';
 }
 
+function parseGoalIdFromPath(pathname) {
+  const parts = pathname.split('/').filter(Boolean);
+  if (parts[0] === 'goal' && parts[1]) return parts[1];
+  return null;
+}
+
 export default function App() {
   const [goals, setGoals] = useState([]);
-  const [selectedGoalId, setSelectedGoalId] = useState(null);
+  const [selectedGoalId, setSelectedGoalId] = useState(parseGoalIdFromPath(window.location.pathname));
   const [search, setSearch] = useState('');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [logs, setLogs] = useState([]);
+  const [eventStore, setEventStore] = useState({});
+  const [goalDetail, setGoalDetail] = useState(null);
 
   const selectedGoal = useMemo(() => goals.find((g) => g.goal_id === selectedGoalId) || null, [goals, selectedGoalId]);
+  const liveLogs = useMemo(() => (selectedGoalId ? (eventStore[selectedGoalId] || []) : []), [eventStore, selectedGoalId]);
 
   const refreshGoals = async (q = '') => {
     const res = await fetch(`${API_BASE}/api/goals${q ? `?q=${encodeURIComponent(q)}` : ''}`);
     if (!res.ok) return;
     const data = await res.json();
     setGoals(data.goals || []);
-    if (!selectedGoalId && data.goals?.length) setSelectedGoalId(data.goals[0].goal_id);
   };
 
-  const loadGoal = async (goalId) => {
-    const res = await fetch(`${API_BASE}/api/goals/${goalId}`);
-    if (!res.ok) return null;
-    return res.json();
+  const loadGoalDetails = async (goalId) => {
+    const res = await fetch(`${API_BASE}/api/goals/${goalId}/details`);
+    if (!res.ok) return;
+    setGoalDetail(await res.json());
   };
 
   useEffect(() => {
@@ -41,21 +48,29 @@ export default function App() {
     ws.onmessage = async (event) => {
       try {
         const msg = JSON.parse(event.data);
-        setLogs((prev) => [msg, ...prev].slice(0, 300));
-        if (msg.goal_id) {
-          await refreshGoals(search);
+        if (!msg.goal_id) return;
+        setEventStore((prev) => ({ ...prev, [msg.goal_id]: [msg, ...(prev[msg.goal_id] || [])].slice(0, 500) }));
+        setGoals((prev) => prev.map((g) => (g.goal_id === msg.goal_id && msg.payload?.status ? { ...g, status: msg.payload.status } : g)));
+        if (msg.goal_id === selectedGoalId) {
+          await loadGoalDetails(selectedGoalId);
         }
       } catch (_e) {
         // ignore malformed message
       }
     };
     return () => ws.close();
-  }, []);
+  }, [selectedGoalId]);
 
   useEffect(() => {
     const t = setTimeout(() => refreshGoals(search), 250);
     return () => clearTimeout(t);
   }, [search]);
+
+  useEffect(() => {
+    if (!selectedGoalId) return;
+    window.history.replaceState({}, '', `/goal/${selectedGoalId}`);
+    loadGoalDetails(selectedGoalId);
+  }, [selectedGoalId]);
 
   const createGoal = async (e) => {
     e.preventDefault();
@@ -80,39 +95,46 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ goal_prompt: `${selectedGoal.title}\n${selectedGoal.description}` })
     });
-    await refreshGoals(search);
+  };
+
+  const resolveHumanTask = async (task, resolution) => {
+    if (!selectedGoalId) return;
+    await fetch(`${API_BASE}/api/goals/${selectedGoalId}/human-tasks/${task.id}/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(resolution)
+    });
+    await loadGoalDetails(selectedGoalId);
   };
 
   const deleteGoal = async (goalId) => {
     if (!window.confirm('Delete this goal permanently?')) return;
     const res = await fetch(`${API_BASE}/api/goals/${goalId}`, { method: 'DELETE' });
     if (!res.ok) return;
-    if (selectedGoalId === goalId) setSelectedGoalId(null);
+    if (selectedGoalId === goalId) {
+      setSelectedGoalId(null);
+      setGoalDetail(null);
+      window.history.replaceState({}, '', '/');
+    }
     await refreshGoals(search);
   };
 
-  const [goalDetail, setGoalDetail] = useState(null);
-  useEffect(() => {
-    if (!selectedGoalId) return;
-    loadGoal(selectedGoalId).then(setGoalDetail);
-  }, [selectedGoalId, goals]);
-
-  const dagNodes = (goalDetail?.dag?.tasks || []).map((t) => ({ id: t.task_id, label: `${t.task_id}: ${t.title}` }));
-  const dagEdges = (goalDetail?.dag?.tasks || []).flatMap((t) => (t.depends_on || []).map((dep) => ({ source: dep, target: t.task_id })));
+  const dagNodes = (goalDetail?.goal?.dag?.tasks || []).map((t) => ({ id: t.task_id, label: `${t.task_id}: ${t.title}` }));
+  const dagEdges = (goalDetail?.goal?.dag?.tasks || []).flatMap((t) => (t.depends_on || []).map((dep) => ({ source: dep, target: t.task_id })));
 
   return (
     <main className="app-shell">
-      <section className="glossy-panel card">
-        <h2>Create Goal</h2>
-        <form className="goal-form" onSubmit={createGoal}>
-          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Goal title" />
-          <textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Goal description" />
-          <button className="btn" type="submit">Create</button>
-        </form>
-      </section>
+      <section className="grid-layout">
+        <section className="glossy-panel card">
+          <h2>Create Goal</h2>
+          <form className="goal-form" onSubmit={createGoal}>
+            <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Goal title" />
+            <textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Goal description" />
+            <button className="btn" type="submit">Create</button>
+          </form>
+        </section>
 
-      <section className="detail-layout">
-        <div className="glossy-panel card">
+        <section className="glossy-panel card">
           <h2>Goals</h2>
           <input placeholder="Search goals" value={search} onChange={(e) => setSearch(e.target.value)} />
           <ul className="goal-list" style={{ marginTop: 10 }}>
@@ -126,32 +148,62 @@ export default function App() {
               </li>
             ))}
           </ul>
-        </div>
+        </section>
+      </section>
 
-        <div className="glossy-panel card" style={{ maxWidth: 900 }}>
-          <h2>Goal Detail</h2>
+      <section className="detail-layout">
+        <section className="glossy-panel card">
+          <h2>Goal Details /goal/:id</h2>
           {selectedGoal ? (
             <>
               <p><strong>{selectedGoal.title}</strong> — {selectedGoal.description}</p>
               <button className="btn" onClick={runGoal}>Run Goal</button>
-              <h3>DAG</h3>
+              <h3>DAG visualization</h3>
               <TaskGraph nodes={dagNodes} edges={dagEdges} />
-              <h3>Human Tasks</h3>
-              <div className="event-log" style={{ maxHeight: 120 }}>
-                {(goalDetail?.human_tasks || []).length === 0 ? <p>No human tasks</p> : (goalDetail?.human_tasks || []).map((t) => <p key={t.id || `${t.node_id}-${t.reason}`}>{JSON.stringify(t)}</p>)}
+
+              <h3>Node detail / iterations</h3>
+              <div className="event-log">
+                <pre>{JSON.stringify(goalDetail?.node_iterations || {}, null, 2)}</pre>
               </div>
-              <h3>Activity Timeline / Logs</h3>
-              <div className="event-log tall">
-                {logs.map((l, idx) => (
-                  <details key={`${idx}-${l.timestamp || ''}`}>
-                    <summary>{l.type || l.event || 'event'} @ {l.timestamp || 'n/a'}</summary>
-                    <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(l, null, 2)}</pre>
+
+              <h3>Human task panel</h3>
+              <div className="event-log">
+                {(goalDetail?.goal?.human_tasks || []).length === 0 ? <p>No human tasks</p> : (goalDetail?.goal?.human_tasks || []).map((task) => (
+                  <details key={task.id || `${task.node_id}-${task.reason}`}>
+                    <summary>{task.type || 'FIX_COMMAND'} • {task.reason} • {task.status}</summary>
+                    <pre>{JSON.stringify(task, null, 2)}</pre>
+                    <div className="action-row">
+                      <button onClick={() => resolveHumanTask(task, { type: 'FIX_COMMAND', command: prompt('Command override') || '' })}>Submit command</button>
+                      <button onClick={() => resolveHumanTask(task, { type: 'APPROVE_PLAN', approve: true })}>Approve plan</button>
+                      <button onClick={() => resolveHumanTask(task, { type: 'PROVIDE_INPUT', input_value: prompt('Missing input') || '' })}>Provide input</button>
+                    </div>
                   </details>
                 ))}
               </div>
             </>
           ) : <p className="muted">Select a goal.</p>}
-        </div>
+        </section>
+
+        <section className="glossy-panel card">
+          <h2>Activity Timeline / Logs</h2>
+          <h3>Realtime event stream</h3>
+          <div className="event-log tall">
+            {liveLogs.map((l, idx) => (
+              <details key={`${idx}-${l.timestamp || ''}`}>
+                <summary>{l.type || 'event'} @ {l.timestamp || 'n/a'}</summary>
+                <pre>{JSON.stringify(l, null, 2)}</pre>
+              </details>
+            ))}
+          </div>
+          <h3>LLM request / response logs</h3>
+          <div className="event-log">
+            <pre>{JSON.stringify(goalDetail?.llm_logs || [], null, 2)}</pre>
+          </div>
+          <h3>Git commit timeline</h3>
+          <div className="event-log">
+            <pre>{JSON.stringify({ planning: goalDetail?.planning_git_timeline || [], code: goalDetail?.code_git_timeline || [] }, null, 2)}</pre>
+          </div>
+        </section>
       </section>
     </main>
   );
