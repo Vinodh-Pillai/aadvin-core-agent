@@ -2,16 +2,8 @@ import React, { useCallback, useMemo } from 'react';
 import ReactFlow, { Background, Controls, MiniMap, Position } from 'reactflow';
 import 'reactflow/dist/style.css';
 
-const placeholderNodes = [
-  {
-    id: 'waiting',
-    data: { label: 'Awaiting LLM DAG response' },
-    style: { background: '#0f172a', color: '#fff', border: '1px solid #60a5fa' }
-  }
-];
-
 function layoutNodes(nodes, edges) {
-  const source = nodes && nodes.length > 0 ? [...nodes].sort((a, b) => String(a.id).localeCompare(String(b.id))) : placeholderNodes;
+  const source = nodes && nodes.length > 0 ? [...nodes].sort((a, b) => String(a.id).localeCompare(String(b.id))) : [];
   const incomingCount = new Map();
   const adjacency = new Map();
 
@@ -51,7 +43,7 @@ function layoutNodes(nodes, edges) {
       id: node.id,
       data: { label: node.label || node.data?.label || node.id },
       position: node.position || { x: 40 + lane * 220, y: 16 + level * 110 },
-      style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa', padding: 4, width: 180 },
+      style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa', padding: 4, width: 200, maxWidth: 200, overflowWrap: 'anywhere' },
       sourcePosition: Position.Bottom,
       targetPosition: Position.Top,
       meta: node.meta

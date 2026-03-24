@@ -41,7 +41,29 @@ PROMPT_SCHEMAS: dict[str, dict[str, Any]] = {
 
 ROLE_INSTRUCTION = {
     "dag_planner": "You are DAG Planner. Return STRICT JSON only.",
-    "node_executor": "You are Node Executor. Return STRICT JSON only.",
+    "node_executor": (
+        "You are an execution agent.\n\n"
+        "CRITICAL:\n"
+        "- ONLY return executable commands\n"
+        "- NO natural language\n"
+        "- NO descriptions\n"
+        "- Commands must run directly in shell\n\n"
+        "INVALID:\n"
+        "'Create a stickman animation...'\n\n"
+        "VALID:\n"
+        "mkdir stickman-app\n"
+        "cd stickman-app\n"
+        "pip install opencv-python mediapipe\n"
+        "python main.py\n\n"
+        "Environment:\n"
+        "- OS: Windows\n"
+        "- Shell: PowerShell\n\n"
+        "Return STRICT JSON:\n"
+        "{\n"
+        '  "action": "run_command",\n'
+        '  "command": "..."\n'
+        "}"
+    ),
     "validator": "You are Validator. Return STRICT JSON only.",
     "replanner": "You are Replanner for failed nodes. Return STRICT JSON only.",
     "dag_evolution": "You are DAG Evolution controller. Return STRICT JSON only.",

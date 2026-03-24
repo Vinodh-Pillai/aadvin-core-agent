@@ -1,9 +1,11 @@
 """FastAPI app wiring for autonomous runtime APIs and websocket stream."""
 
 import asyncio
+import concurrent.futures
 import importlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -51,6 +53,11 @@ def _normalize_provider_type(provider_type: str) -> str:
     if normalized in {"openai", "openaicompatible", "openai_compatible"}:
         return "openai_compatible"
     return normalized
+
+
+def _sanitize_node_title(objective: str, index: int) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", objective.lower()).strip("-")
+    return cleaned[:48] or f"node-{index}"
 
 
 def _default_config_payload() -> dict[str, Any]:
@@ -103,6 +110,14 @@ def create_api_app() -> Any:
     class ConfigUpdateRequest(BaseModel):
         llm: dict[str, Any]
         execution: dict[str, Any]
+
+    class HumanTaskResolveRequest(BaseModel):
+        type: str
+        command: str | None = None
+        file_path: str | None = None
+        file_content: str | None = None
+        input_value: str | None = None
+        approve: bool | None = None
 
     app = FastAPI(title="AadVin Core Agent")
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -243,12 +258,66 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=404, detail="Goal not found")
         return goal
 
+    @app.get("/api/goals/{goal_id}/details")
+    async def get_goal_details(goal_id: str) -> dict:
+        goal = goals.get(goal_id)
+        if not goal:
+            raise HTTPException(status_code=404, detail="Goal not found")
+
+        planning = create_goal_workspace(goal_id)
+        llm_logs_path = planning.planning_repo / "llm" / "requests_responses.jsonl"
+        node_iterations_dir = planning.planning_repo / "node_iterations"
+        evo_log_path = planning.planning_repo / "evolution_log.jsonl"
+        llm_logs = [json.loads(line) for line in llm_logs_path.read_text(encoding="utf-8").splitlines() if line.strip()] if llm_logs_path.exists() else []
+        evolution = [json.loads(line) for line in evo_log_path.read_text(encoding="utf-8").splitlines() if line.strip()] if evo_log_path.exists() else []
+        node_iterations: dict[str, list[dict[str, Any]]] = {}
+        if node_iterations_dir.exists():
+            for file in sorted(node_iterations_dir.glob("*.jsonl")):
+                node_iterations[file.stem] = [json.loads(line) for line in file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+        def _git_log(repo_path: Path) -> list[dict[str, str]]:
+            proc = os.popen(f"cd {repo_path} && git log --pretty=format:'%h|%ad|%s' --date=iso 2>/dev/null")
+            raw = proc.read().strip()
+            proc.close()
+            rows = []
+            for line in raw.splitlines():
+                parts = line.split("|", 2)
+                if len(parts) == 3:
+                    rows.append({"hash": parts[0], "timestamp": parts[1], "message": parts[2]})
+            return rows
+
+        return {
+            "goal": goal,
+            "events": goal.get("events", []),
+            "llm_logs": llm_logs,
+            "node_iterations": node_iterations,
+            "dag_evolution_log": evolution,
+            "planning_git_timeline": _git_log(planning.planning_repo),
+            "code_git_timeline": _git_log(planning.code_repo),
+        }
+
     @app.get("/api/goals/{goal_id}/events")
     async def get_goal_events(goal_id: str) -> dict:
         goal = goals.get(goal_id)
         if not goal:
             raise HTTPException(status_code=404, detail="Goal not found")
         return {"goal_id": goal_id, "events": goal.get("events", [])}
+
+    @app.post("/api/goals/{goal_id}/human-tasks/{task_id}/resolve")
+    async def resolve_human_task(goal_id: str, task_id: str, payload: HumanTaskResolveRequest = Body(...)) -> dict:
+        goal = goals.get(goal_id)
+        if not goal:
+            raise HTTPException(status_code=404, detail="Goal not found")
+        tasks = goal.get("human_tasks", [])
+        target = next((t for t in tasks if t.get("id") == task_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Human task not found")
+        target["status"] = "resolved"
+        target["resolution"] = payload.model_dump()
+        await _emit(goal_id, "HUMAN_TASK_RESOLVED", int(goal.get("dag", {}).get("version", 1) if goal.get("dag") else 1), target.get("node_id"), None, {"task_id": task_id, "resolution": payload.model_dump()})
+        goal["status"] = "in_progress"
+        _upsert_goal(goal)
+        return {"status": "accepted", "task_id": task_id, "goal_id": goal_id}
 
     @app.post("/api/goals/{goal_id}/run")
     async def run_goal(goal_id: str, payload: RunGoalRequest = Body(...)) -> dict:
@@ -277,6 +346,14 @@ def create_api_app() -> Any:
             tools={"python": runtime.env_scanner.scan().python_version, "node": runtime.env_scanner.scan().has_node, "git": runtime.env_scanner.scan().has_git},
         )
 
+        def _call_llm_blocking(messages: list[dict[str, str]], task_type: str) -> dict[str, Any]:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(lambda: asyncio.run(llm_service.run_json(messages=messages, config=llm_config, task_type=task_type)))
+                try:
+                    return future.result(timeout=max(10, llm_config.timeout + 5))
+                except Exception:
+                    return {"parsed": None}
+
         # Multi-turn planning bootstrap.
         planner_messages = [
             {"role": "system", "content": build_system_prompt("dag_planner", machine)},
@@ -293,13 +370,19 @@ def create_api_app() -> Any:
             parsed = {}
         raw_nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
         if not isinstance(raw_nodes, list) or not raw_nodes:
-            raw_nodes = [{"node_id": "node-1", "title": "command_success", "objective": "execute goal prompt", "execution_strategy": "run command", "validation_strategy": "command_success", "dependencies": [], "contract_schema": {}, "retry_budget": 30, "input": {"command": payload.goal_prompt}}]
+            raw_nodes = [
+                {"node_id": "initialize-project", "objective": "Initialize project workspace", "validation_strategy": "command_success", "dependencies": [], "input": {"command": "pwd"}},
+                {"node_id": "install-dependencies", "objective": "Install required dependencies", "validation_strategy": "command_success", "dependencies": ["initialize-project"], "input": {"command": "python -m pip --version"}},
+                {"node_id": "implement-solution", "objective": "Implement requested workflow components", "validation_strategy": "command_success", "dependencies": ["install-dependencies"], "input": {"command": "ls"}},
+                {"node_id": "verify-solution", "objective": "Run verification checks", "validation_strategy": "command_success", "dependencies": ["implement-solution"], "input": {"command": "pytest -q"}},
+            ]
 
         tasks: list[TaskNode] = []
         for i, item in enumerate(raw_nodes, start=1):
-            node_id = str(item.get("node_id", f"node-{i}"))
+            objective = str(item.get("objective", payload.goal_prompt))
+            node_id = str(item.get("node_id", _sanitize_node_title(objective, i)))
             validator = str(item.get("validation_strategy", item.get("validator", "command_success")))
-            description = str(item.get("input", {}).get("command", item.get("objective", payload.goal_prompt)))
+            description = str(item.get("input", {}).get("command", objective))
             tasks.append(TaskNode(task_id=node_id, title=validator, description=description, depends_on=[str(x) for x in item.get("dependencies", item.get("depends_on", []))]))
 
         dag = TaskDAG(goal_id=goal_id, tasks=tasks)
@@ -309,13 +392,40 @@ def create_api_app() -> Any:
 
         await _emit(goal_id, "DAG_UPDATED", 1, None, None, {"version": 1, "reason": "initial multi-turn DAG", "dag": dag.model_dump(mode="json")})
 
-        def node_planner(node: TaskNode, _history: list[Any], _last: dict[str, Any] | None) -> dict[str, Any]:
-            return {"type": "run_command", "payload": {"command": node.description}}
+        def node_planner(node: TaskNode, history: list[Any], last: dict[str, Any] | None) -> dict[str, Any]:
+            failure_suffix = ""
+            if last:
+                failure_suffix = (
+                    "\nYour previous command was invalid or failed.\n"
+                    "You MUST generate a corrected executable command.\n"
+                    "DO NOT repeat previous response.\n"
+                    f"Error Context JSON: {json.dumps(last, default=str)}"
+                )
+            prompt = (
+                f"Node objective: {node.task_id}\n"
+                f"Execution target: {node.description}\n"
+                f"Attempt history length: {len(history)}"
+                f"{failure_suffix}"
+            )
+            messages = [
+                {"role": "system", "content": build_system_prompt("node_executor", machine)},
+                {"role": "user", "content": prompt},
+            ]
+            response = _call_llm_blocking(messages, "node_executor")
+            parsed = response.get("parsed") or {}
+            command = str(parsed.get("command", node.description)).strip()
+            return {"type": "run_command", "payload": {"command": command}}
 
         def replanner(failure_payload: dict[str, Any]) -> dict[str, Any]:
-            stderr = str(failure_payload.get("stderr", "")).lower()
-            if "not found" in stderr:
-                return {"decision": "add_new_node", "patch": {"task_id": f"install-{failure_payload['node_id']}", "title": "command_success", "description": "echo install dependency", "depends_on": []}}
+            messages = [
+                {"role": "system", "content": "Your previous command was invalid or failed. You MUST generate a corrected executable command. DO NOT repeat previous response. Return STRICT JSON only."},
+                {"role": "user", "content": json.dumps(failure_payload)},
+            ]
+            response = _call_llm_blocking(messages, "node_executor")
+            parsed = response.get("parsed") or {}
+            cmd = str(parsed.get("command", "")).strip()
+            if cmd:
+                return {"decision": "retry_same_node", "action": {"type": "run_command", "payload": {"command": cmd}}}
             return {"decision": "retry_same_node"}
 
         def emit_runtime(event_type: str, body: dict[str, Any]) -> None:
