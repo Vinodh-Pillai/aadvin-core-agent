@@ -1,5 +1,6 @@
 """FastAPI app wiring for runtime APIs and websocket stream."""
 
+import asyncio
 import importlib
 import json
 import os
@@ -11,7 +12,13 @@ from typing import Any
 
 from aadvin_core_agent.contracts.validator import ContractViolationError, validate_contract_json
 from aadvin_core_agent.core.config import ExecutionConfig, LLMProviderConfig
+from aadvin_core_agent.dag.evolution import evolve_dag
+from aadvin_core_agent.dag.models import TaskDAG, TaskNode
+from aadvin_core_agent.llm.prompts import MachineContext, build_system_prompt
+from aadvin_core_agent.llm.service import LLMService
 from aadvin_core_agent.orchestration.executor import default_runtime
+from aadvin_core_agent.orchestration.node_runtime import NodeExecutionRuntime, create_goal_workspace
+from aadvin_core_agent.persistence.database import DAGVersion, HumanTaskRecord, NodeAttemptRecord, make_session_factory
 from aadvin_core_agent.streaming.ws_hub import WebSocketHub
 
 
@@ -126,6 +133,8 @@ def create_api_app() -> Any:
     )
     hub = WebSocketHub()
     runtime = default_runtime()
+    llm_service = LLMService()
+    session_factory = make_session_factory()
     goals: dict[str, dict[str, Any]] = {}
     db_path = Path("aadvin_core_agent.db")
 
@@ -252,6 +261,19 @@ def create_api_app() -> Any:
         env = runtime.env_scanner.scan()
         return {"status": "ok", "python": env.python_version}
 
+    @app.get("/api/llm/health")
+    async def llm_health() -> dict:
+        runtime_config = _load_runtime_config()
+        llm_config = LLMProviderConfig(
+            provider_type=_normalize_provider_type(runtime_config["llm"]["provider_type"]),
+            endpoint_url=runtime_config["llm"]["endpoint_url"],
+            model_name=runtime_config["llm"]["model_name"],
+            api_key=runtime_config["llm"].get("api_key"),
+            timeout=int(runtime_config["llm"]["timeout"]),
+            retry_count=int(runtime_config["llm"]["retry_count"]),
+        )
+        return await llm_service.health(llm_config)
+
     @app.get("/api/config/defaults")
     async def defaults() -> dict:
         return _default_config_payload()
@@ -354,38 +376,24 @@ def create_api_app() -> Any:
         resolved_api_key = payload.api_key if payload.api_key is not None else runtime_config["llm"].get("api_key")
         resolved_timeout = payload.timeout if payload.timeout is not None else int(runtime_config["llm"]["timeout"])
         resolved_retry_count = payload.retry_count if payload.retry_count is not None else int(runtime_config["llm"]["retry_count"])
-        resolved_max_steps = payload.max_steps_per_goal if payload.max_steps_per_goal is not None else int(runtime_config["execution"]["max_steps_per_goal"])
         resolved_max_retries = payload.max_retries_per_task if payload.max_retries_per_task is not None else int(runtime_config["execution"]["max_retries_per_task"])
-        resolved_max_backtracks = payload.max_backtracks_per_task if payload.max_backtracks_per_task is not None else int(runtime_config["execution"]["max_backtracks_per_task"])
 
         goal["status"] = "in_progress"
-        append_event(
-            goal_id,
-            "GOAL_RUN_REQUESTED",
-            {
-                "provider": resolved_provider,
-                "model": resolved_model,
-                "timeout": resolved_timeout,
-                "execution": {
-                    "max_steps_per_goal": resolved_max_steps,
-                    "max_retries_per_task": resolved_max_retries,
-                    "max_backtracks_per_task": resolved_max_backtracks,
-                },
+        await hub.broadcast_json({"event": "GOAL_STARTED", "goal_id": goal_id})
+        append_event(goal_id, "GOAL_STARTED", {"goal_id": goal_id, "title": goal["title"]})
+
+        machine_context = MachineContext(
+            os=("windows" if os.name == "nt" else "linux"),
+            shell=("powershell" if os.name == "nt" else "bash"),
+            workspace=str(Path.cwd()),
+            tools={
+                "python": runtime.env_scanner.scan().python_version,
+                "node": "available" if runtime.env_scanner.scan().has_node else "missing",
+                "git": runtime.env_scanner.scan().has_git,
             },
-            source="ui",
-            target="backend",
         )
-        contract_schema = _expected_contract()
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are the execution planner. Return only JSON matching this exact schema with no extra keys: "
-                    f"{json.dumps(contract_schema)}"
-                ),
-            },
-            {"role": "user", "content": payload.goal_prompt},
-        ]
+        planner_prompt = build_system_prompt("dag_planner", machine_context)
+        messages = [{"role": "system", "content": planner_prompt}, {"role": "user", "content": payload.goal_prompt}]
 
         llm_config = LLMProviderConfig(
             provider_type=resolved_provider,
@@ -395,70 +403,72 @@ def create_api_app() -> Any:
             timeout=resolved_timeout,
             retry_count=resolved_retry_count,
         )
-        _ = ExecutionConfig(
-            max_steps_per_goal=resolved_max_steps,
-            max_retries_per_task=resolved_max_retries,
-            max_backtracks_per_task=resolved_max_backtracks,
+
+        llm_result = await llm_service.run_json(messages=messages, config=llm_config, task_type="dag_planner")
+        append_event(goal_id, "LLM_RESPONSE_RECEIVED", {"raw": llm_result.get("raw", ""), "parsed": llm_result.get("parsed")})
+
+        parsed = llm_result.get("parsed") or {}
+        suggested_nodes = parsed.get("nodes") if isinstance(parsed, dict) else None
+        if not isinstance(suggested_nodes, list) or not suggested_nodes:
+            suggested_nodes = [{"node_id": "node-1", "title": "command_success", "depends_on": [], "executor": "run_command", "validator": "command_success", "input": {"command": payload.goal_prompt}}]
+
+        tasks: list[TaskNode] = []
+        for item in suggested_nodes:
+            node_id = str(item.get("node_id", f"node-{len(tasks)+1}"))
+            title = str(item.get("validator", "command_success"))
+            desc = str(item.get("input", {}).get("command", payload.goal_prompt))
+            tasks.append(TaskNode(task_id=node_id, title=title, description=desc, depends_on=[str(x) for x in item.get("depends_on", [])]))
+
+        dag = TaskDAG(goal_id=goal_id, tasks=tasks)
+
+        planning = create_goal_workspace(goal_id)
+        planning.write_dag_version(1, dag, "initial DAG generated")
+        planning.commit_planning("dag-v1: initial DAG")
+        append_event(goal_id, "DAG_UPDATED", {"goal_id": goal_id, "version": 1, "reason": "initial DAG generated"})
+        await hub.broadcast_json({"event": "DAG_UPDATED", "goal_id": goal_id, "version": 1})
+
+        def emit_runtime(event_type: str, body: dict[str, Any]) -> None:
+            append_event(goal_id, event_type, body)
+            asyncio.create_task(hub.broadcast_json({"event": event_type, "goal_id": goal_id, **body}))
+
+        runtime_loop = NodeExecutionRuntime(
+            goal_id=goal_id,
+            dag=dag,
+            workspace=planning.code_repo,
+            planning_manager=planning,
+            max_attempts_per_node=max(1, resolved_max_retries + 1),
+            event_callback=emit_runtime,
         )
+        result = runtime_loop.run_ready_nodes()
 
-        request_curl = _build_curl(resolved_provider, resolved_endpoint, resolved_model, messages, resolved_api_key)
-        append_event(
-            goal_id,
-            "LLM_REQUEST_SENT",
-            {
-                "messages": messages,
-                "model": resolved_model,
-                "provider": resolved_provider,
-                "expected_contract": contract_schema,
-                "curl": request_curl,
-            },
-            source="backend",
-            target="llm",
-        )
-        await hub.broadcast_json({"event": "LLM_REQUEST_SENT", "goal_id": goal_id})
+        with session_factory() as session:
+            session.add(DAGVersion(goal_id=goal_id, version=1, reason="initial DAG generated", dag_json=dag.model_dump(mode="json")))
+            for attempt in result["attempts"]:
+                session.add(NodeAttemptRecord(goal_id=goal_id, node_id=attempt["node_id"], attempt_number=attempt["attempt"], action_json=attempt["action"], result_json=attempt["result"], validator_json=attempt["validator"]))
+            for human in result["human_tasks"]:
+                session.add(HumanTaskRecord(goal_id=goal_id, node_id=human["node_id"], reason=human["reason"], status=human["status"]))
+            session.commit()
 
-        try:
-            mock_response = os.getenv("AADVIN_MOCK_LLM_RESPONSE", "").strip()
-            ci_mode = os.getenv("CI", "").strip().lower() in {"1", "true", "yes"}
-            if mock_response and ci_mode:
-                response = {"content": mock_response, "raw": {"provider": "mock-ci"}}
-                append_event(goal_id, "LLM_RESPONSE_MOCKED", {"enabled": True, "source": "CI"}, source="backend", target="backend")
-            else:
-                response = await runtime.model_orchestrator.route_request(messages=messages, config=llm_config)
-            append_event(
-                goal_id,
-                "LLM_RESPONSE_RECEIVED",
-                {"content": response.get("content", ""), "raw": response.get("raw", {})},
-                source="llm",
-                target="backend",
-            )
-            content = response.get("content", "")
-            try:
-                validated = validate_contract_json(content)
-                validated_payload = validated.model_dump()
-                append_event(goal_id, "CONTRACT_VALID", validated_payload)
-                goal_status = validated_payload.get("goal_status")
-                if goal_status == "completed":
-                    goal["status"] = "completed"
-                elif goal_status == "failed":
-                    goal["status"] = "failed"
-                elif goal_status == "requires_human_review":
-                    goal["status"] = "paused-human-review"
-                else:
-                    goal["status"] = "in_progress"
-            except ContractViolationError as exc:
-                append_event(goal_id, "CONTRACT_INVALID", {"error": str(exc), "content": content})
-                goal["status"] = "failed"
+        for attempt in result["attempts"]:
+            await hub.broadcast_json({"event": "NODE_ATTEMPT", "goal_id": goal_id, "node_id": attempt["node_id"], "attempt": attempt["attempt"]})
+            await hub.broadcast_json({"event": "VALIDATION_RESULT", "goal_id": goal_id, "node_id": attempt["node_id"], "validator": attempt["validator"]})
+        for human in result["human_tasks"]:
+            await hub.broadcast_json({"event": "HUMAN_TASK_CREATED", "goal_id": goal_id, "node_id": human["node_id"], "reason": human["reason"]})
 
-        except Exception as exc:
-            append_event(goal_id, "LLM_REQUEST_FAILED", {"error": str(exc)}, source="backend", target="ui")
-            await hub.broadcast_json({"event": "LLM_REQUEST_FAILED", "goal_id": goal_id})
-            _upsert_goal(goal)
-            raise HTTPException(status_code=502, detail=f"LLM request failed: {exc}") from exc
+        if result["human_tasks"]:
+            goal["status"] = "paused-human-review"
+            evolution = evolve_dag(dag, "modify_node", result["human_tasks"][0]["node_id"], {"status": "blocked"}, f"changed approach due to repeated failure in node {result['human_tasks'][0]['node_id']}")
+            if evolution.changed:
+                planning.write_dag_version(2, evolution.dag, evolution.reason)
+                planning.commit_planning(f"dag-v2: changed approach due to repeated failure in node {result['human_tasks'][0]['node_id']}")
+                append_event(goal_id, "DAG_UPDATED", {"goal_id": goal_id, "version": 2, "reason": evolution.reason})
+                await hub.broadcast_json({"event": "DAG_UPDATED", "goal_id": goal_id, "version": 2})
+        else:
+            goal["status"] = "completed"
 
         _upsert_goal(goal)
         await hub.broadcast_json({"event": "GOAL_UPDATED", "goal_id": goal_id, "status": goal["status"]})
-        return {"goal_id": goal_id, "status": goal["status"], "event_count": len(goal["events"])}
+        return {"goal_id": goal_id, "status": goal["status"], "event_count": len(goal["events"]), "attempt_count": len(result["attempts"]), "human_task_count": len(result["human_tasks"])}
 
     @app.websocket("/ws/logs")
     async def ws_logs(websocket: WebSocket):
