@@ -20,7 +20,8 @@ class ModelOrchestrator:
     async def route_request(self, messages: list[dict[str, str]], config: Any, task_type: str = "general") -> dict[str, Any]:
         chosen_model = self.choose_model(task_type, config)
         self.start_model(chosen_model)
-        provider = get_provider_client(str(config.provider_type.value))
+        provider_type = config.provider_type.value if hasattr(config.provider_type, "value") else config.provider_type
+        provider = get_provider_client(str(provider_type))
         return await provider.generate_response(messages, config)
 
     def start_model(self, model_name: str) -> None:

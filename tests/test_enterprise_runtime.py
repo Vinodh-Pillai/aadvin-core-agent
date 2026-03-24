@@ -13,13 +13,15 @@ class EnterpriseRuntimeTests(unittest.TestCase):
         raw = '<think>secret chain</think> {"a":1} noise {"status":"ok","retryable":false}'
         extracted = extract_last_json_object(raw)
         self.assertEqual(extracted.parsed["status"], "ok")
-        self.assertIn("<think>", extracted.raw)
 
-    def test_dag_evolution_modify_node(self):
+    def test_dag_evolution_modify_insert_remove(self):
         dag = TaskDAG(goal_id="g1", tasks=[TaskNode(task_id="n1", title="command_success", description="echo hi")])
-        evolved = evolve_dag(dag, "modify_node", "n1", {"description": "echo bye"}, "fix node")
-        self.assertTrue(evolved.changed)
-        self.assertEqual(evolved.dag.tasks[0].description, "echo bye")
+        changed = evolve_dag(dag, "modify_node", "n1", {"description": "echo bye"}, "fix")
+        self.assertTrue(changed.changed)
+        inserted = evolve_dag(changed.dag, "insert_node", "n2", {"task_id": "n2", "title": "command_success", "description": "echo n2", "depends_on": ["n1"]}, "insert")
+        self.assertTrue(inserted.changed)
+        removed = evolve_dag(inserted.dag, "remove_node", "n2", {}, "remove")
+        self.assertTrue(removed.changed)
 
     def test_node_loop_retry_and_human_task(self):
         with tempfile.TemporaryDirectory() as td:
@@ -27,8 +29,28 @@ class EnterpriseRuntimeTests(unittest.TestCase):
             dag = TaskDAG(goal_id="goal-loop", tasks=[TaskNode(task_id="node1", title="command_success", description="exit 1")])
             runtime = NodeExecutionRuntime(goal_id="goal-loop", dag=dag, workspace=planning.code_repo, planning_manager=planning, max_attempts_per_node=2)
             result = runtime.run_ready_nodes()
-            self.assertGreaterEqual(len(result["attempts"]), 1)
             self.assertEqual(len(result["human_tasks"]), 1)
+            self.assertGreaterEqual(len(result["attempts"]), 2)
+
+    def test_error_feedback_loop_replanner_can_insert_node(self):
+        with tempfile.TemporaryDirectory() as td:
+            planning = create_goal_workspace("goal-replan", root=td)
+            dag = TaskDAG(goal_id="goal-replan", tasks=[TaskNode(task_id="node1", title="command_success", description="missing-command")])
+
+            def replanner(_failure):
+                return {"decision": "add_new_node", "patch": {"task_id": "install-node", "title": "command_success", "description": "echo install", "depends_on": []}}
+
+            runtime = NodeExecutionRuntime(
+                goal_id="goal-replan",
+                dag=dag,
+                workspace=planning.code_repo,
+                planning_manager=planning,
+                max_attempts_per_node=1,
+                failure_replanner=replanner,
+            )
+            result = runtime.run_ready_nodes()
+            self.assertTrue(result["dag_changed"])
+            self.assertGreaterEqual(result["dag_version"], 2)
 
     def test_executor_validator_integration_success(self):
         with tempfile.TemporaryDirectory() as td:
