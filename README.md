@@ -22,6 +22,7 @@
 - ✅ Phase 14: Child agent scaffolding
 - ✅ Phase 15: Self-improving learning engine
 - ✅ Phase 16: Strategy engine
+- ✅ Phase 17: Persona registry + runtime governance foundations
 
 ## Monorepo Layout
 
@@ -37,6 +38,7 @@
   - `openai-compatible` uses `POST /v1/chat/completions` payload (`model`, `messages`, `temperature: 0`) and optional bearer token.
 - Goal runs must use saved configuration values when run payload fields are omitted.
 - Goal detail DAG layout must remain stable between re-renders for the same data.
+- Persona lifecycle is API-managed (`/api/personas`) with versioning, rollback, and websocket updates.
 
 ## Run Backend
 

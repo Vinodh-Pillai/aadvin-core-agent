@@ -1,3 +1,3 @@
-"""LLM contract package."""
+"""Runtime contract package."""
 
-__all__ = ["llm_contract", "validator"]
+__all__ = ["llm_contract", "validator", "agent_protocols"]
