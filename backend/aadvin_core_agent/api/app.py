@@ -19,6 +19,7 @@ from aadvin_core_agent.llm.service import LLMService
 from aadvin_core_agent.orchestration.executor import default_runtime
 from aadvin_core_agent.orchestration.node_runtime import NodeExecutionRuntime, create_goal_workspace
 from aadvin_core_agent.persistence.database import DAGVersion, HumanTaskRecord, NodeAttemptRecord, make_session_factory
+from aadvin_core_agent.personas import PersonaRegistry
 from aadvin_core_agent.streaming.ws_hub import WebSocketHub
 
 
@@ -119,12 +120,23 @@ def create_api_app() -> Any:
         input_value: str | None = None
         approve: bool | None = None
 
+    class PersonaSaveRequest(BaseModel):
+        payload: dict[str, Any]
+        change_note: str = ""
+        actor: str = "ui"
+
+    class PersonaRollbackRequest(BaseModel):
+        version: int
+        actor: str = "ui"
+
     app = FastAPI(title="AadVin Core Agent")
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
     hub = WebSocketHub()
     runtime = default_runtime()
     llm_service = LLMService()
     session_factory = make_session_factory()
+    persona_registry = PersonaRegistry(session_factory)
+    persona_registry.ensure_defaults()
     goals: dict[str, dict[str, Any]] = {}
     db_path = Path("aadvin_core_agent.db")
 
@@ -258,6 +270,45 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=404, detail="Goal not found")
         return goal
 
+    @app.get("/api/personas")
+    async def list_personas(q: str | None = Query(default=None)) -> dict:
+        return {"personas": persona_registry.list_personas(query=q or "")}
+
+    @app.get("/api/personas/{agent_id}")
+    async def get_persona(agent_id: str) -> dict:
+        persona = persona_registry.get_persona(agent_id)
+        if persona is None:
+            raise HTTPException(status_code=404, detail="Persona not found")
+        return {"persona": persona}
+
+    @app.post("/api/personas/{agent_id}/versions")
+    async def save_persona_version(agent_id: str, body: PersonaSaveRequest = Body(...)) -> dict:
+        payload = dict(body.payload)
+        payload["agent_id"] = agent_id
+        result = persona_registry.save_new_version(agent_id, payload, actor=body.actor, change_note=body.change_note)
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("errors", ["invalid persona payload"]))
+        await hub.broadcast_json({
+            "type": "PERSONA_UPDATED",
+            "timestamp": _utc_now(),
+            "agent_id": agent_id,
+            "payload": {"version": result["version"], "is_active": result["is_active"]},
+        })
+        return result
+
+    @app.post("/api/personas/{agent_id}/rollback")
+    async def rollback_persona(agent_id: str, body: PersonaRollbackRequest = Body(...)) -> dict:
+        result = persona_registry.rollback(agent_id, int(body.version), actor=body.actor)
+        if not result.get("ok"):
+            raise HTTPException(status_code=404, detail=result.get("error", "persona version not found"))
+        await hub.broadcast_json({
+            "type": "PERSONA_UPDATED",
+            "timestamp": _utc_now(),
+            "agent_id": agent_id,
+            "payload": {"active_version": result["active_version"], "action": "rollback"},
+        })
+        return result
+
     @app.get("/api/goals/{goal_id}/details")
     async def get_goal_details(goal_id: str) -> dict:
         goal = goals.get(goal_id)
@@ -326,6 +377,7 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=404, detail="Goal not found")
 
         runtime_cfg = _load_runtime_config()
+        persona_bindings = {item["agent_id"]: item["version"] for item in persona_registry.list_personas()}
         llm_config = LLMProviderConfig(
             provider_type=_normalize_provider_type(payload.provider_type or runtime_cfg["llm"]["provider_type"]),
             endpoint_url=payload.endpoint_url or runtime_cfg["llm"]["endpoint_url"],
@@ -336,6 +388,7 @@ def create_api_app() -> Any:
         )
 
         goal["status"] = "in_progress"
+        goal["persona_bindings"] = persona_bindings
         _upsert_goal(goal)
         planning = create_goal_workspace(goal_id)
 
