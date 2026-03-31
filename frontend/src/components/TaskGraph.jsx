@@ -1,6 +1,33 @@
 import React, { useCallback, useMemo } from 'react';
-import ReactFlow, { Background, Controls, MiniMap, Position } from 'reactflow';
+import ReactFlow, { Background, Controls, MiniMap, Position, Handle } from 'reactflow';
 import 'reactflow/dist/style.css';
+
+function statusTone(status) {
+  if (status === 'completed' || status === 'success') return '#22c55e';
+  if (status === 'in_progress' || status === 'running') return '#60a5fa';
+  if (status === 'blocked' || status === 'failed' || status === 'fail') return '#f87171';
+  if (status === 'retrying') return '#fbbf24';
+  return '#94a3b8';
+}
+
+function RichNode({ data }) {
+  const tone = statusTone(data.status);
+  return (
+    <div className="dag-node" style={{ borderColor: tone }}>
+      <Handle type="target" position={Position.Top} style={{ background: tone }} />
+      <div className="dag-node-header">
+        <strong>{data.title || data.label}</strong>
+        <span className="dag-chip">{data.status || 'pending'}</span>
+      </div>
+      <p className="dag-sub">{data.nodeType || 'node'} • {data.agent || 'runtime'}</p>
+      {data.planSummary ? <p className="dag-line">{data.planSummary}</p> : null}
+      {data.activitySummary ? <p className="dag-line">{data.activitySummary}</p> : null}
+      {data.latestAction ? <p className="dag-line"><span>Latest:</span> {data.latestAction}</p> : null}
+      {data.changeReason ? <p className="dag-line"><span>Changed:</span> {data.changeReason}</p> : null}
+      <Handle type="source" position={Position.Bottom} style={{ background: tone }} />
+    </div>
+  );
+}
 
 function layoutNodes(nodes, edges) {
   const source = nodes && nodes.length > 0 ? [...nodes].sort((a, b) => String(a.id).localeCompare(String(b.id))) : [];
@@ -41,9 +68,10 @@ function layoutNodes(nodes, edges) {
     laneOffsets.set(level, lane + 1);
     return {
       id: node.id,
-      data: { label: node.label || node.data?.label || node.id },
+      type: 'rich',
+      data: { label: node.label || node.data?.label || node.id, ...node.data },
       position: node.position || { x: 40 + lane * 220, y: 16 + level * 110 },
-      style: node.style || { background: '#1f2937', color: '#fff', border: '1px solid #60a5fa', padding: 4, width: 200, maxWidth: 200, overflowWrap: 'anywhere' },
+      style: node.style || { width: 320, maxWidth: 320 },
       sourcePosition: Position.Bottom,
       targetPosition: Position.Top,
       meta: node.meta
@@ -56,8 +84,9 @@ function withEdgeIds(edges) {
     id: edge.id || `e-${edge.source}-${edge.target}-${index}`,
     source: edge.source,
     target: edge.target,
-    animated: true,
-    style: { stroke: '#60a5fa' }
+    animated: edge.animated ?? true,
+    style: { stroke: edge.color || '#60a5fa', strokeWidth: 1.6 },
+    type: 'smoothstep'
   }));
 }
 
@@ -71,20 +100,25 @@ export default function TaskGraph({ nodes, edges, onNodeClick }) {
 
   const renderedNodes = useMemo(() => layoutNodes(nodes, edges), [nodes, edges]);
   const renderedEdges = useMemo(() => withEdgeIds(edges), [edges]);
+  const nodeTypes = useMemo(() => ({ rich: RichNode }), []);
 
   return (
-    <div style={{ height: 320, borderRadius: 10, overflow: 'hidden' }}>
+    <div style={{ height: 500, borderRadius: 12, overflow: 'hidden', border: '1px solid rgba(96, 165, 250, 0.3)' }}>
       <ReactFlow
         nodes={renderedNodes}
         edges={renderedEdges}
+        nodeTypes={nodeTypes}
         fitView
         nodesDraggable={false}
         nodesConnectable={false}
         elementsSelectable
         onNodeClick={handleNodeClick}
+        minZoom={0.2}
+        maxZoom={1.8}
+        proOptions={{ hideAttribution: true }}
       >
-        <MiniMap pannable zoomable />
-        <Controls />
+        <MiniMap pannable zoomable nodeColor={(n) => statusTone(n.data?.status)} />
+        <Controls showInteractive={false} />
         <Background gap={16} color="#1e3a8a" />
       </ReactFlow>
     </div>

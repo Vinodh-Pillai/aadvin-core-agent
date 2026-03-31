@@ -27,6 +27,27 @@ def _utc_now() -> str:
     return datetime.now(tz=timezone.utc).isoformat()
 
 
+def _processing_summary(event_type: str, payload: dict[str, Any]) -> str:
+    node_id = str(payload.get("node_id") or payload.get("task_id") or "").strip()
+    if event_type == "NODE_ATTEMPT":
+        action = payload.get("action", {})
+        command = str(action.get("payload", {}).get("command", "")).strip()
+        return f"Executor running {node_id or 'node'}: {command[:80]}".strip()
+    if event_type == "VALIDATION_RESULT":
+        return f"Validator checking {node_id or 'node'}: {payload.get('reason', payload.get('status', 'in progress'))}"
+    if event_type == "DAG_UPDATED":
+        return f"Planner updated DAG: {payload.get('reason', 'plan refined')}"
+    if event_type == "ROLLBACK_APPLIED":
+        return f"Executor rollback applied: {payload.get('reason', 'retry cleanup')}"
+    if event_type == "NODE_STARTED":
+        return f"Planner executing node {node_id or ''}".strip()
+    if event_type == "GOAL_COMPLETED":
+        return "Goal execution completed"
+    if event_type == "NODE_FAILED":
+        return "Node failed and requires review"
+    return str(payload.get("summary", event_type))
+
+
 
 
 def _expected_contract() -> dict[str, str]:
@@ -185,6 +206,7 @@ def create_api_app() -> Any:
                 "events": runtime.workflow_engine.replay(goal_id).get("events", []),
                 "dag": None,
                 "human_tasks": [],
+                "processing_summary": "Awaiting execution.",
             }
             for goal_id, title, description, status, created_at in rows
         }
@@ -206,6 +228,7 @@ def create_api_app() -> Any:
         goal = goals.get(goal_id)
         if goal is not None:
             goal.setdefault("events", []).append(event)
+            goal["processing_summary"] = _processing_summary(event_type, {**payload, "node_id": node_id})
             _upsert_goal(goal)
         await hub.broadcast_json(event)
 
@@ -243,12 +266,24 @@ def create_api_app() -> Any:
         items = list(goals.values())
         if query:
             items = [g for g in items if query in g["title"].lower() or query in g["description"].lower() or query in g["goal_id"].lower()]
-        return {"goals": [{"goal_id": g["goal_id"], "title": g["title"], "description": g["description"], "status": g["status"], "created_at": g["created_at"]} for g in items]}
+        return {
+            "goals": [
+                {
+                    "goal_id": g["goal_id"],
+                    "title": g["title"],
+                    "description": g["description"],
+                    "status": g["status"],
+                    "created_at": g["created_at"],
+                    "processing_summary": g.get("processing_summary", "Awaiting execution."),
+                }
+                for g in items
+            ]
+        }
 
     @app.post("/api/goals")
     async def create_goal(payload: GoalCreateRequest = Body(...)) -> dict:
         goal_id = f"goal-{uuid.uuid4().hex[:8]}"
-        goal = {"goal_id": goal_id, "title": payload.title, "description": payload.description, "status": "queued", "created_at": _utc_now(), "events": [], "dag": None, "human_tasks": []}
+        goal = {"goal_id": goal_id, "title": payload.title, "description": payload.description, "status": "queued", "created_at": _utc_now(), "events": [], "dag": None, "human_tasks": [], "processing_summary": "Goal created and queued."}
         goals[goal_id] = goal
         _upsert_goal(goal)
         await _emit(goal_id, "GOAL_CREATED", 0, None, None, {"title": payload.title, "description": payload.description})
