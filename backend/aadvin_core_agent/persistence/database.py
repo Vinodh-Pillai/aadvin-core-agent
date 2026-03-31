@@ -143,8 +143,18 @@ class HumanTaskRecord(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     goal_id: Mapped[str] = mapped_column(String(64), index=True)
     node_id: Mapped[str] = mapped_column(String(64), index=True)
+    task_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    issue_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     reason: Mapped[str] = mapped_column(Text)
+    current_action: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    suggested_resolutions: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    editable_fields: Mapped[list | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(32), default="open")
+    user_response: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    system_resolution: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    resolved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 

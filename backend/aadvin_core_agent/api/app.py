@@ -118,6 +118,14 @@ def _default_config_payload() -> dict[str, Any]:
             "max_retries_per_task": 30,
             "max_backtracks_per_task": 3,
         },
+        "feature_flags": {
+            "agentic_runtime_enabled": True,
+            "contract_validation_enabled": True,
+            "step_scoped_checkpointing_enabled": True,
+            "human_task_actions_enabled": True,
+            "live_dag_enabled": True,
+            "goal_timeline_enabled": True,
+        },
     }
 
 
@@ -173,6 +181,13 @@ def create_api_app() -> Any:
         "OVERRIDE_NODE_DIRECTION",
         "RESUME_WITH_FEEDBACK",
         "REVIEW_CONSENSUS_BRIEF",
+        "APPROVE_SUGGESTED_FIX",
+        "EDIT_AND_SUBMIT_COMMAND",
+        "EDIT_AND_SUBMIT_FILE_CONTENT",
+        "RETRY_NODE",
+        "SKIP_NODE",
+        "OVERRIDE_VALIDATOR",
+        "SEND_BACK_TO_RECOVERY_AGENT",
     }
 
     class PersonaSaveRequest(BaseModel):
@@ -259,6 +274,7 @@ def create_api_app() -> Any:
             "payload": payload,
         }
         runtime.workflow_engine.append_event(goal_id, event_type, event, task_id=node_id)
+        runtime.workflow_engine.append_event(goal_id, "TIMELINE_EVENT_CREATED", {"source_event_type": event_type, "node_id": node_id, "attempt_id": attempt_id}, task_id=node_id)
         goal = goals.get(goal_id)
         if goal is not None:
             goal.setdefault("events", []).append(event)
@@ -277,6 +293,7 @@ def create_api_app() -> Any:
 
     @app.put("/api/config")
     async def update_runtime_config(payload: ConfigUpdateRequest = Body(...)) -> dict:
+        current = _load_runtime_config()
         merged = {
             "llm": {
                 "provider_type": _normalize_provider_type(str(payload.llm.get("provider_type", "ollama")) or "ollama"),
@@ -291,6 +308,7 @@ def create_api_app() -> Any:
                 "max_retries_per_task": max(1, int(payload.execution.get("max_retries_per_task", 30))),
                 "max_backtracks_per_task": max(0, int(payload.execution.get("max_backtracks_per_task", 3))),
             },
+            "feature_flags": current.get("feature_flags", _default_config_payload()["feature_flags"]),
         }
         return _save_runtime_config(merged)
 
@@ -409,6 +427,7 @@ def create_api_app() -> Any:
         return {
             "goal": goal,
             "events": goal.get("events", []),
+            "timeline": (await get_goal_timeline(goal_id)).get("timeline", []),
             "llm_logs": llm_logs,
             "node_iterations": node_iterations,
             "dag_evolution_log": evolution,
@@ -423,6 +442,32 @@ def create_api_app() -> Any:
             raise HTTPException(status_code=404, detail="Goal not found")
         return {"goal_id": goal_id, "events": goal.get("events", [])}
 
+    @app.get("/api/goals/{goal_id}/timeline")
+    async def get_goal_timeline(goal_id: str) -> dict:
+        if goal_id not in goals:
+            raise HTTPException(status_code=404, detail="Goal not found")
+        rows = runtime.workflow_engine.replay(goal_id).get("events", [])
+        timeline: list[dict[str, Any]] = []
+        for row in rows:
+            payload = row.get("payload_json", {}) if isinstance(row, dict) else {}
+            timeline.append(
+                {
+                    "timestamp": row.get("timestamp"),
+                    "goal_id": goal_id,
+                    "node_id": row.get("task_id"),
+                    "source_type": "agent" if row.get("agent_id") else "orchestrator",
+                    "source_id": row.get("agent_id") or "runtime",
+                    "event_type": row.get("event_type"),
+                    "summary": _processing_summary(str(row.get("event_type")), payload if isinstance(payload, dict) else {}),
+                    "payload": payload if isinstance(payload, dict) else {},
+                    "related_artifacts": payload.get("related_artifacts", []) if isinstance(payload, dict) else [],
+                    "checkpoint_id": (payload.get("checkpoint", {}) or {}).get("name") if isinstance(payload, dict) else None,
+                    "attempt_id": row.get("task_id"),
+                }
+            )
+        timeline.sort(key=lambda item: item.get("timestamp", ""))
+        return {"goal_id": goal_id, "timeline": timeline}
+
     @app.post("/api/goals/{goal_id}/human-tasks/{task_id}/resolve")
     async def resolve_human_task(goal_id: str, task_id: str, payload: HumanTaskResolveRequest = Body(...)) -> dict:
         goal = goals.get(goal_id)
@@ -436,8 +481,11 @@ def create_api_app() -> Any:
         target = next((t for t in tasks if t.get("id") == task_id), None)
         if not target:
             raise HTTPException(status_code=404, detail="Human task not found")
+        await _emit(goal_id, "HUMAN_TASK_ACTION_SUBMITTED", int(goal.get("dag", {}).get("version", 1) if goal.get("dag") else 1), target.get("node_id"), None, {"task_id": task_id, "action": action_type})
         target["status"] = "resolved"
-        target["resolution"] = payload_data
+        target["user_response"] = payload_data
+        target["updated_at"] = _utc_now()
+        target["resolved_by"] = "human"
         target["steering"] = {
             "action": action_type,
             "command_override": payload_data.get("command"),
@@ -532,6 +580,16 @@ def create_api_app() -> Any:
                     depends_on=[str(x) for x in item.get("dependencies", item.get("depends_on", []))],
                     stage=stage,
                     preconditions=preconditions,
+                    contract={
+                        "title": objective,
+                        "purpose": f"Execute operational step for {node_id}",
+                        "owner_agent": str(item.get("owner_agent", "executor")),
+                        "inputs": [description],
+                        "expected_outputs": [str(v) for v in item.get("expected_outputs", []) if str(v).strip()],
+                        "validation_contract": {"validator": validator},
+                        "recovery_policy": {"retryable": True},
+                        "success_criteria": [str(v) for v in item.get("success_criteria", []) if str(v).strip()],
+                    },
                 )
             )
 
@@ -543,18 +601,26 @@ def create_api_app() -> Any:
         await _emit(goal_id, "DAG_UPDATED", 1, None, None, {"version": 1, "reason": "initial multi-turn DAG", "dag": dag.model_dump(mode="json")})
 
         def node_planner(node: TaskNode, history: list[Any], last: dict[str, Any] | None) -> dict[str, Any]:
-            failure_suffix = ""
-            if last:
-                failure_suffix = (
-                    "\nYour previous command was invalid or failed.\n"
-                    "You MUST generate a corrected executable command.\n"
-                    "DO NOT repeat previous response.\n"
-                    f"Error Context JSON: {json.dumps(last, default=str)}"
-                )
+            runtime_state = (
+                "Workspace execution summary:\n"
+                f"- what already succeeded: {[h.node_id for h in history if getattr(h.validator, 'status', '') == 'success'][:5]}\n"
+                f"- what currently exists in workspace: {sorted([p.name for p in planning.code_repo.iterdir()]) if planning.code_repo.exists() else []}\n"
+                f"- what failed most recently: {(last or {}).get('action', {}).get('payload', {}).get('command', 'none') if isinstance(last, dict) else 'none'}\n"
+                f"- why it failed: {(last or {}).get('validator', {}).get('reason', 'n/a') if isinstance(last, dict) else 'n/a'}\n"
+                "- what should not be repeated: do not recreate existing directories; avoid duplicate commands\n"
+                f"- the exact next objective: {node.description}"
+            )
+            failure_suffix = (
+                "\nYour previous command was invalid or failed.\n"
+                "You MUST generate a corrected executable command.\n"
+                "DO NOT repeat previous response.\n"
+                f"Error Context JSON: {json.dumps(last, default=str)}"
+            ) if last else ""
             prompt = (
                 f"Node objective: {node.task_id}\n"
                 f"Execution target: {node.description}\n"
                 f"Attempt history length: {len(history)}"
+                f"\n{runtime_state}\n"
                 f"{failure_suffix}"
             )
             messages = [
@@ -599,14 +665,30 @@ def create_api_app() -> Any:
             for attempt in result["attempts"]:
                 session.add(NodeAttemptRecord(goal_id=goal_id, node_id=attempt["node_id"], attempt_number=attempt["attempt"], action_json=attempt["action"], result_json=attempt["result"], validator_json=attempt["validator"]))
             for human in result["human_tasks"]:
-                session.add(HumanTaskRecord(goal_id=goal_id, node_id=human["node_id"], reason=human["reason"], status=human["status"]))
+                session.add(
+                    HumanTaskRecord(
+                        goal_id=goal_id,
+                        node_id=human["node_id"],
+                        task_id=human.get("task_id") or human.get("id"),
+                        issue_type=human.get("issue_type"),
+                        summary=human.get("summary"),
+                        reason=human["reason"],
+                        current_action=human.get("current_action"),
+                        suggested_resolutions=human.get("suggested_resolutions"),
+                        editable_fields=human.get("editable_fields"),
+                        status=human["status"],
+                    )
+                )
             session.commit()
 
         goal["dag"] = result["dag"]
         goal["human_tasks"] = result["human_tasks"]
         goal["workspace_state"] = result.get("workspace_state", {})
+        goal["durable_workspace_state"] = result.get("durable_workspace_state", {})
         goal["checkpoint"] = result.get("checkpoint")
         goal["rollbacks"] = result.get("rollbacks", [])
+        goal["checkpoint_summaries"] = result.get("checkpoint_summaries", [])
+        goal["agents"] = result.get("agents", [])
         goal["status"] = "paused-human-review" if result["human_tasks"] else "completed"
         _upsert_goal(goal)
 
