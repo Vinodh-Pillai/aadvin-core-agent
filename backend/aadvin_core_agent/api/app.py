@@ -37,8 +37,14 @@ def _processing_summary(event_type: str, payload: dict[str, Any]) -> str:
         return f"Validator checking {node_id or 'node'}: {payload.get('reason', payload.get('status', 'in progress'))}"
     if event_type == "DAG_UPDATED":
         return f"Planner updated DAG: {payload.get('reason', 'plan refined')}"
+    if event_type == "NODE_BLOCKED":
+        return f"Planner inserting prerequisite scaffold nodes: {', '.join(payload.get('blockers', [])[:2]) or 'node not ready'}"
     if event_type == "ROLLBACK_APPLIED":
         return f"Executor rollback applied: {payload.get('reason', 'retry cleanup')}"
+    if event_type == "VALIDATION_RESULT" and payload.get("classification"):
+        return f"Validator classified failure as {payload.get('classification')}"
+    if event_type == "CONSENSUS_ATTEMPT":
+        return f"Consensus evaluating {payload.get('reason', 'resolution path')}"
     if event_type == "NODE_STARTED":
         return f"Planner executing node {node_id or ''}".strip()
     if event_type == "GOAL_COMPLETED":
@@ -80,6 +86,21 @@ def _normalize_provider_type(provider_type: str) -> str:
 def _sanitize_node_title(objective: str, index: int) -> str:
     cleaned = re.sub(r"[^a-z0-9]+", "-", objective.lower()).strip("-")
     return cleaned[:48] or f"node-{index}"
+
+
+def _infer_stage_from_objective(objective: str) -> str:
+    text = objective.lower()
+    if any(k in text for k in {"discover", "analyze", "inspect"}):
+        return "discovery"
+    if any(k in text for k in {"design", "architecture"}):
+        return "design"
+    if any(k in text for k in {"test", "validate"}):
+        return "validation"
+    if any(k in text for k in {"init", "scaffold", "setup", "install"}):
+        return "scaffold"
+    if any(k in text for k in {"release", "deploy"}):
+        return "release"
+    return "implementation"
 
 
 def _default_config_payload() -> dict[str, Any]:
@@ -140,6 +161,19 @@ def create_api_app() -> Any:
         file_content: str | None = None
         input_value: str | None = None
         approve: bool | None = None
+
+    allowed_human_actions = {
+        "FIX_COMMAND",
+        "APPROVE_OR_REJECT_DAG_CHANGE",
+        "PROVIDE_MISSING_INPUT",
+        "EDIT_ARTIFACT",
+        "CHOOSE_RESOLUTION",
+        "MARK_DEPENDENCY_TO_INSTALL",
+        "INSERT_MANUAL_PREREQUISITE_NODE",
+        "OVERRIDE_NODE_DIRECTION",
+        "RESUME_WITH_FEEDBACK",
+        "REVIEW_CONSENSUS_BRIEF",
+    }
 
     class PersonaSaveRequest(BaseModel):
         payload: dict[str, Any]
@@ -394,13 +428,24 @@ def create_api_app() -> Any:
         goal = goals.get(goal_id)
         if not goal:
             raise HTTPException(status_code=404, detail="Goal not found")
+        payload_data = payload.model_dump() if hasattr(payload, "model_dump") else dict(vars(payload))
+        action_type = str(payload_data.get("type", "")).strip()
+        if action_type not in allowed_human_actions:
+            raise HTTPException(status_code=400, detail=f"Unsupported human task action '{action_type}'")
         tasks = goal.get("human_tasks", [])
         target = next((t for t in tasks if t.get("id") == task_id), None)
         if not target:
             raise HTTPException(status_code=404, detail="Human task not found")
         target["status"] = "resolved"
-        target["resolution"] = payload.model_dump()
-        await _emit(goal_id, "HUMAN_TASK_RESOLVED", int(goal.get("dag", {}).get("version", 1) if goal.get("dag") else 1), target.get("node_id"), None, {"task_id": task_id, "resolution": payload.model_dump()})
+        target["resolution"] = payload_data
+        target["steering"] = {
+            "action": action_type,
+            "command_override": payload_data.get("command"),
+            "artifact_edit": {"path": payload_data.get("file_path"), "content": payload_data.get("file_content")} if payload_data.get("file_path") else None,
+            "input": payload_data.get("input_value"),
+            "approve": payload_data.get("approve"),
+        }
+        await _emit(goal_id, "HUMAN_TASK_RESOLVED", int(goal.get("dag", {}).get("version", 1) if goal.get("dag") else 1), target.get("node_id"), None, {"task_id": task_id, "resolution": payload_data})
         goal["status"] = "in_progress"
         _upsert_goal(goal)
         return {"status": "accepted", "task_id": task_id, "goal_id": goal_id}
@@ -471,7 +516,24 @@ def create_api_app() -> Any:
             node_id = str(item.get("node_id", _sanitize_node_title(objective, i)))
             validator = str(item.get("validation_strategy", item.get("validator", "command_success")))
             description = str(item.get("input", {}).get("command", objective))
-            tasks.append(TaskNode(task_id=node_id, title=validator, description=description, depends_on=[str(x) for x in item.get("dependencies", item.get("depends_on", []))]))
+            stage = str(item.get("stage", _infer_stage_from_objective(objective)))
+            preconditions = item.get("preconditions", {})
+            if not isinstance(preconditions, dict):
+                preconditions = {}
+            if stage not in {"discovery", "design"}:
+                preconditions.setdefault("required_environment", ["workspace_exists"])
+            if "src" in description:
+                preconditions.setdefault("required_directories", ["src"])
+            tasks.append(
+                TaskNode(
+                    task_id=node_id,
+                    title=validator,
+                    description=description,
+                    depends_on=[str(x) for x in item.get("dependencies", item.get("depends_on", []))],
+                    stage=stage,
+                    preconditions=preconditions,
+                )
+            )
 
         dag = TaskDAG(goal_id=goal_id, tasks=tasks)
         planning.write_dag_version(1, dag, "initial multi-turn DAG")
@@ -542,6 +604,9 @@ def create_api_app() -> Any:
 
         goal["dag"] = result["dag"]
         goal["human_tasks"] = result["human_tasks"]
+        goal["workspace_state"] = result.get("workspace_state", {})
+        goal["checkpoint"] = result.get("checkpoint")
+        goal["rollbacks"] = result.get("rollbacks", [])
         goal["status"] = "paused-human-review" if result["human_tasks"] else "completed"
         _upsert_goal(goal)
 

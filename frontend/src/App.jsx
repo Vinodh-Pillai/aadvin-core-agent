@@ -313,6 +313,10 @@ export default function App() {
                 <div className="event-log">
                   <pre>{JSON.stringify(goalDetail?.node_iterations || {}, null, 2)}</pre>
                 </div>
+                <h3>Checkpoint / Rollback</h3>
+                <div className="event-log">
+                  <pre>{JSON.stringify({ checkpoint: goalDetail?.goal?.checkpoint, rollbacks: goalDetail?.goal?.rollbacks || [] }, null, 2)}</pre>
+                </div>
               </>
             )}
           </section>
@@ -343,6 +347,14 @@ export default function App() {
                   <pre>{JSON.stringify(l, null, 2)}</pre>
                 </details>
               ))}
+            </div>
+            <h2>Human Task Panel</h2>
+            <div className="event-log tall">
+              <pre>{JSON.stringify(goalDetail?.goal?.human_tasks || [], null, 2)}</pre>
+            </div>
+            <h2>Artifact / Workspace Browser</h2>
+            <div className="event-log tall">
+              <pre>{JSON.stringify(goalDetail?.goal?.workspace_state || {}, null, 2)}</pre>
             </div>
           </section>
         </section>

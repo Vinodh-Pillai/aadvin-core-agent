@@ -17,6 +17,7 @@ from aadvin_core_agent.dag.evolution import evolve_dag
 from aadvin_core_agent.dag.manager import TaskDAGManager
 from aadvin_core_agent.dag.models import TaskDAG, TaskNode
 from aadvin_core_agent.execution.repeat_detector import RepeatedCommandDetector
+from aadvin_core_agent.orchestration.workspace_state import WorkspaceStateAnalyzer, evaluate_node_readiness
 
 
 @dataclass(slots=True)
@@ -207,14 +208,38 @@ class ValidatorRegistry:
     def _classify(self, execution_result: dict[str, Any], validator_type: str) -> str:
         stderr = str(execution_result.get("stderr", "")).lower()
         code = int(execution_result.get("exit_code", 1))
+        stdout = str(execution_result.get("stdout", "")).lower()
+        command = str(execution_result.get("command", "")).strip().lower()
+        if "modulenotfounderror" in stderr and "no module named 'src'" in stderr:
+            return "missing_source_package"
+        if "modulenotfounderror" in stderr and "no module named" in stderr:
+            return "missing_module"
+        if "no such file or directory" in stderr and "src" in stderr:
+            return "missing_source_package"
+        if "not found" in stderr and any(token in stderr for token in {"pip", "npm", "python", "pytest"}):
+            return "missing_dependency"
+        if "could not find a version that satisfies" in stderr or "no matching distribution found" in stderr:
+            return "missing_dependency"
+        if "permission denied" in stderr:
+            return "environment_issue"
+        if "contract" in stderr and "drift" in stderr:
+            return "contract_drift"
+        if "stale artifact" in stderr or "artifact is stale" in stderr:
+            return "artifact_staleness"
+        if command and not any(ch.isalpha() for ch in command):
+            return "invalid_command"
+        if "ambiguous" in stderr or "unclear" in stdout:
+            return "ambiguity"
+        if "test failed" in stderr and validator_type == "build_success":
+            return "test_quality_issue"
         if validator_type == "file_exists" and "missing file" in stderr:
             return "invalid_output"
         if "not found" in stderr or "no such file" in stderr:
-            return "dependency_missing"
+            return "missing_project_root"
         if code == 2 and ("syntax" in stderr or "parse" in stderr):
             return "syntax_error"
         if code != 0:
-            return "runtime_error"
+            return "plan_deficiency"
         return "success"
 
     def _resolve_candidate_paths(self, expected_path: str, runtime_paths: dict[str, Any]) -> list[Path]:
@@ -358,9 +383,48 @@ class NodeExecutionRuntime:
         self.repeat_detector = RepeatedCommandDetector()
         self.executors = ExecutorRegistry(workspace)
         self.validators = ValidatorRegistry(workspace)
+        self.workspace_analyzer = WorkspaceStateAnalyzer(workspace)
         self.planning = planning_manager
         self.attempts: list[NodeAttempt] = []
         self.last_success_checkpoint = self._snapshot_workspace("initial")
+        self.rollbacks: list[dict[str, Any]] = []
+        self.consensus_attempts: dict[str, int] = {}
+
+    def _update_subflow(self, node_id: str, **fields: str) -> None:
+        try:
+            target = self.manager.get_task(node_id)
+        except KeyError:
+            return
+        subflow = target.subflow.model_copy(update=fields)
+        target.subflow = subflow
+
+    def _infer_prerequisite_nodes(self, node: TaskNode, reasons: list[str]) -> list[dict[str, Any]]:
+        existing_ids = {t.task_id for t in self.dag.tasks}
+        proposals: list[dict[str, Any]] = []
+
+        def _add(task_id: str, title: str, description: str, stage: str, preconditions: dict[str, Any]) -> None:
+            if task_id in existing_ids:
+                return
+            proposals.append(
+                {
+                    "task_id": task_id,
+                    "title": title,
+                    "description": description,
+                    "depends_on": [],
+                    "stage": stage,
+                    "preconditions": preconditions,
+                }
+            )
+            existing_ids.add(task_id)
+
+        if any("missing source package" in r or "missing directory: src" in r for r in reasons):
+            _add("create-project-root", "scaffold_project", "Create project root", "scaffold", {"required_environment": ["workspace_exists"]})
+            _add("create-src-package", "run_command", "mkdir -p src && touch src/__init__.py", "scaffold", {"required_environment": ["workspace_exists"]})
+        if any("missing module" in r and "src/webcam.py" in r for r in reasons):
+            _add("create-webcam-module", "run_command", "test -f src/webcam.py || echo 'def initialize_webcam():\\n    return True' > src/webcam.py", "scaffold", {"required_directories": ["src"]})
+        if any("missing dependency" in r or "missing dependency manifest" in r for r in reasons):
+            _add("install-dependencies", "run_command", "python -m pip install -r requirements.txt", "scaffold", {"required_files": ["requirements.txt"]})
+        return proposals
 
     def _snapshot_workspace(self, name: str) -> WorkspaceCheckpoint:
         files: dict[str, bytes] = {}
@@ -438,7 +502,7 @@ class NodeExecutionRuntime:
         return {"type": action_type, "payload": {"command": node.description, "path": node.task_id}}
 
     def _default_replan(self, failed_action: dict[str, Any], validator: ValidatorResult) -> dict[str, Any]:
-        if failed_action.get("type") == "run_command" and validator.classification in {"dependency_missing", "runtime_error"}:
+        if failed_action.get("type") == "run_command" and validator.classification in {"missing_dependency", "plan_deficiency", "missing_project_root"}:
             payload = dict(failed_action.get("payload", {}))
             command = str(payload.get("command", "")).strip()
             payload["command"] = command if command.endswith("|| true") else f"{command} || true"
@@ -467,16 +531,51 @@ class NodeExecutionRuntime:
         }
 
     def execute_node(self, node: TaskNode) -> tuple[bool, HumanTask | None, bool]:
+        self._update_subflow(node.task_id, planner="running", executor="pending", validator="pending", ara="running")
         self._emit("NODE_STARTED", {**self._base_event(node_id=node.task_id), "payload": {"title": node.title, "objective": node.description}})
         attempt_history: list[NodeAttempt] = []
         action = self._default_action(node)
         changed_dag = False
+        snapshot = self.workspace_analyzer.analyze(last_checkpoint_files=set(self.last_success_checkpoint.files.keys()))
+        ready, blockers = evaluate_node_readiness(node, self.dag, snapshot)
+        if not ready:
+            self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
+            node.blocked_reason = "; ".join(blockers)
+            self._emit(
+                "NODE_BLOCKED",
+                {
+                    **self._base_event(node_id=node.task_id),
+                    "payload": {
+                        "reason": "readiness_preconditions_not_met",
+                        "blockers": blockers,
+                        "workspace_state": snapshot.as_dict(),
+                    },
+                },
+            )
+            self._update_subflow(node.task_id, planner="repairing", validator="diagnosing", ara="completed")
+            inserts = self._infer_prerequisite_nodes(node, blockers)
+            for patch in inserts:
+                evolved = evolve_dag(self.dag, "insert_node", patch["task_id"], patch, f"planner inserted prerequisite for {node.task_id}")
+                if evolved.changed:
+                    self.dag = evolved.dag
+                    self.manager = TaskDAGManager(self.dag)
+                    changed_dag = True
+                    self.dag_version += 1
+                    self.planning.write_dag_version(self.dag_version, self.dag, evolved.reason)
+                    self._emit(
+                        "DAG_UPDATED",
+                        {**self._base_event(node_id=node.task_id), "payload": {"version": self.dag_version, "reason": evolved.reason, "inserted_node": patch["task_id"]}},
+                    )
+            self._update_subflow(node.task_id, planner="blocked", validator="blocked", executor="blocked", ara="completed")
+            return False, None, changed_dag
 
         for attempt in range(1, self.max_attempts_per_node + 1):
+            self._update_subflow(node.task_id, planner="running", ara="running")
             if self.node_planner:
                 action = self.node_planner(node, attempt_history, None if not attempt_history else asdict(attempt_history[-1]))
             base = self._base_event(node_id=node.task_id, attempt=attempt)
             self._emit("NODE_ATTEMPT", {**base, "payload": {"attempt": attempt, "action": action}})
+            self._update_subflow(node.task_id, planner="completed", ara="completed", executor="running")
 
             allowed, reason = self.policy.allow(action)
             if not allowed:
@@ -486,12 +585,13 @@ class NodeExecutionRuntime:
                     node_id=node.task_id,
                     type="FIX_COMMAND",
                     reason=reason,
-                    suggested_actions=["Rewrite command into direct shell syntax", "Use a concrete executable tool invocation"],
+                    suggested_actions=["FIX_COMMAND", "CHOOSE_RESOLUTION", "OVERRIDE_NODE_DIRECTION", "RESUME_WITH_FEEDBACK"],
                     current_state_snapshot={"attempt": attempt, "action": action},
                     payload={"action": action},
                     status="requires_human_review",
                 )
                 self._emit("VALIDATION_RESULT", {**base, "payload": {"status": "fail", "retryable": True, "reason": reason, "classification": "invalid_command", "next_action_hint": "generate corrected executable command"}})
+                self._update_subflow(node.task_id, validator="failed", consensus="running")
                 self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
                 self._emit("HUMAN_TASK_CREATED", {**base, "payload": asdict(human)})
                 return False, human, changed_dag
@@ -500,6 +600,7 @@ class NodeExecutionRuntime:
             if command and self.repeat_detector.is_repeated(command):
                 reason = "repeated command rejected; no-repeat enforcement"
                 self._emit("VALIDATION_RESULT", {**base, "payload": {"status": "fail", "retryable": True, "reason": reason, "classification": "repeated_command", "next_action_hint": "generate different command"}})
+                self._update_subflow(node.task_id, validator="failed", consensus="running")
                 failure_payload = {
                     **self._failure_payload(node=node, attempt=attempt, action=action, result={"stdout": "", "stderr": reason, "exit_code": 1}, validator=ValidatorResult(status="fail", retryable=True, reason=reason, classification="repeated_command", next_action_hint="generate different command")),
                     "failure_classification": "repeated_command",
@@ -512,12 +613,14 @@ class NodeExecutionRuntime:
 
             result = self.executors.execute(action)
             self._emit("EXECUTION_OUTPUT", {**base, "payload": result})
+            self._update_subflow(node.task_id, executor="completed", validator="running")
             validator = self.validators.validate(
                 node.title if node.title in {"file_exists", "command_success", "api_response", "build_success"} else "command_success",
                 {"path": action.get("payload", {}).get("path", node.task_id)},
                 result,
             )
             self._emit("VALIDATION_RESULT", {**base, "payload": asdict(validator)})
+            self._update_subflow(node.task_id, validator="completed" if validator.status == "success" else "failed")
 
             attempt_record = NodeAttempt(node.task_id, attempt, action, result, validator)
             self.attempts.append(attempt_record)
@@ -528,6 +631,7 @@ class NodeExecutionRuntime:
             if validator.status == "success":
                 self.manager.mark_status(node.task_id, TaskStatus.COMPLETED)
                 self._emit("NODE_SUCCESS", {**base, "payload": {"attempt": attempt}})
+                self._update_subflow(node.task_id, consensus="not_needed")
                 planning_msg = f"node success checkpoint: {node.task_id}"
                 code_msg = f"[node:{node.task_id}] {node.title} - success"
                 self.planning.commit_planning(planning_msg)
@@ -549,6 +653,19 @@ class NodeExecutionRuntime:
 
             decision = None
             if self.failure_replanner:
+                self._update_subflow(node.task_id, consensus="running")
+                self.consensus_attempts[node.task_id] = self.consensus_attempts.get(node.task_id, 0) + 1
+                self._emit(
+                    "CONSENSUS_ATTEMPT",
+                    {
+                        **base,
+                        "payload": {
+                            "attempt": self.consensus_attempts[node.task_id],
+                            "reason": f"resolve {validator.classification}",
+                            "node_id": node.task_id,
+                        },
+                    },
+                )
                 decision = self.failure_replanner(failure_payload)
                 self.planning.append_llm_exchange("replanner", {"input": failure_payload, "output": decision})
 
@@ -584,20 +701,22 @@ class NodeExecutionRuntime:
                 self.last_success_checkpoint,
                 f"retry requested after node failure: {node.task_id} attempt {attempt}",
             )
+            self.rollbacks.append(rollback)
             self._emit("ROLLBACK_APPLIED", {**base, "payload": rollback})
 
         human = HumanTask(
             id=f"ht-{self.goal_id}-{node.task_id}",
             goal_id=self.goal_id,
             node_id=node.task_id,
-            type="FIX_COMMAND",
+            type="REVIEW_CONSENSUS_BRIEF",
             reason="retry budget exceeded",
-            suggested_actions=["Edit command and resume", "Mark dependency to install then resume"],
+            suggested_actions=["CHOOSE_RESOLUTION", "MARK_DEPENDENCY_TO_INSTALL", "INSERT_MANUAL_PREREQUISITE_NODE", "RESUME_WITH_FEEDBACK"],
             current_state_snapshot={"max_retries_per_node": self.max_attempts_per_node, "attempts": [asdict(a) for a in attempt_history]},
             payload={"max_retries_per_node": self.max_attempts_per_node, "attempts": [asdict(a) for a in attempt_history]},
             status="requires_human_review",
         )
         self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
+        self._update_subflow(node.task_id, consensus="escalated", planner="blocked", executor="blocked", validator="blocked")
         self._emit("NODE_FAILED", {**self._base_event(node_id=node.task_id), "payload": {"reason": human.reason}})
         self._emit("HUMAN_TASK_CREATED", {**self._base_event(node_id=node.task_id), "payload": asdict(human)})
         self.planning.append_node_iteration(node.task_id, {"status": "requires_human_review", "reason": human.reason})
@@ -607,15 +726,25 @@ class NodeExecutionRuntime:
     def run_ready_nodes(self) -> dict[str, Any]:
         human_tasks: list[HumanTask] = []
         dag_changed = False
+        cycles_without_progress = 0
         while True:
             ready = self.manager.ready_tasks()
             if not ready:
                 break
+            progressed = False
             for node in ready:
                 ok, human_task, changed = self.execute_node(node)
                 dag_changed = dag_changed or changed
+                progressed = progressed or ok or changed
                 if not ok and human_task:
                     human_tasks.append(human_task)
+            if not progressed:
+                cycles_without_progress += 1
+                if cycles_without_progress >= 2:
+                    break
+            else:
+                cycles_without_progress = 0
+        final_snapshot = self.workspace_analyzer.analyze(last_checkpoint_files=set(self.last_success_checkpoint.files.keys()))
         return {
             "attempts": [
                 {"node_id": a.node_id, "attempt": a.attempt, "action": a.action, "result": a.result, "validator": asdict(a.validator)}
@@ -625,6 +754,9 @@ class NodeExecutionRuntime:
             "dag_changed": dag_changed,
             "dag_version": self.dag_version,
             "dag": self.dag.model_dump(mode="json"),
+            "workspace_state": final_snapshot.as_dict(),
+            "checkpoint": {"name": self.last_success_checkpoint.name, "created_at": self.last_success_checkpoint.created_at},
+            "rollbacks": self.rollbacks,
         }
 
 
