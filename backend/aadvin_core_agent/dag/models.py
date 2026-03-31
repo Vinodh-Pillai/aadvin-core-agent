@@ -5,6 +5,32 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from aadvin_core_agent.core.enums import TaskStatus
 
 
+class NodePreconditions(BaseModel):
+    """Readiness constraints that must be true before a node executes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    required_artifacts: list[str] = Field(default_factory=list)
+    required_files: list[str] = Field(default_factory=list)
+    required_directories: list[str] = Field(default_factory=list)
+    required_modules: list[str] = Field(default_factory=list)
+    required_predecessors: list[str] = Field(default_factory=list)
+    required_dependency_manifests: list[str] = Field(default_factory=list)
+    required_environment: list[str] = Field(default_factory=list)
+
+
+class NodeSubflowState(BaseModel):
+    """Internal multi-agent node flow state exposed to UI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    planner: str = "pending"
+    executor: str = "pending"
+    validator: str = "pending"
+    consensus: str = "idle"
+    ara: str = "idle"
+
+
 class TaskNode(BaseModel):
     """Single DAG task definition."""
 
@@ -20,6 +46,11 @@ class TaskNode(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     children: list[str] = Field(default_factory=list)
     is_dependency_install_task: bool = False
+    stage: str = "implementation"
+    superseded_by: str | None = None
+    blocked_reason: str | None = None
+    preconditions: NodePreconditions = Field(default_factory=NodePreconditions)
+    subflow: NodeSubflowState = Field(default_factory=NodeSubflowState)
 
 
 class TaskDAG(BaseModel):
