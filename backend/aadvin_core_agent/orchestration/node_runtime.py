@@ -7,6 +7,7 @@ import platform
 import re
 import shutil
 import subprocess
+from hashlib import sha256
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +18,7 @@ from aadvin_core_agent.dag.evolution import evolve_dag
 from aadvin_core_agent.dag.manager import TaskDAGManager
 from aadvin_core_agent.dag.models import TaskDAG, TaskNode
 from aadvin_core_agent.execution.repeat_detector import RepeatedCommandDetector
+from aadvin_core_agent.agent_runtime import AgentTask, WorkspaceState, build_default_registry
 from aadvin_core_agent.orchestration.workspace_state import WorkspaceStateAnalyzer, evaluate_node_readiness
 
 
@@ -27,6 +29,9 @@ class ValidatorResult:
     reason: str
     classification: str
     next_action_hint: str
+    suggested_next_action: str = ""
+    missing_outputs: list[str] = field(default_factory=list)
+    remediation_options: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -48,15 +53,46 @@ class WorkspaceCheckpoint:
 
 @dataclass(slots=True)
 class HumanTask:
-    id: str
+    task_id: str
     goal_id: str
     node_id: str
-    type: str
+    issue_type: str
+    summary: str
     reason: str
-    suggested_actions: list[str]
-    current_state_snapshot: dict[str, Any]
-    payload: dict[str, Any] = field(default_factory=dict)
+    type: str = ""
+    current_action: dict[str, Any] = field(default_factory=dict)
+    suggested_resolutions: list[dict[str, Any]] = field(default_factory=list)
+    editable_fields: list[str] = field(default_factory=list)
+    suggested_actions: list[str] = field(default_factory=list)
+    current_state_snapshot: dict[str, Any] = field(default_factory=dict)
     status: str = "open"
+    user_response: dict[str, Any] | None = None
+    system_resolution: dict[str, Any] | None = None
+    resolved_by: str | None = None
+    created_at: str = field(default_factory=lambda: datetime.now(tz=timezone.utc).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(tz=timezone.utc).isoformat())
+    payload: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def id(self) -> str:
+        return self.task_id
+
+
+@dataclass(slots=True)
+class StepPatchJournalEntry:
+    checkpoint_id: str
+    node_id: str
+    attempt: int
+    operation_category: str
+    files_created: list[str] = field(default_factory=list)
+    files_modified: list[str] = field(default_factory=list)
+    files_deleted: list[str] = field(default_factory=list)
+    before_hash: str = ""
+    after_hash: str = ""
+    command_executed: str = ""
+    stdout: str = ""
+    stderr: str = ""
+    semantic_effect_summary: str = ""
 
 
 class CommandPolicy:
@@ -296,6 +332,30 @@ class ValidatorRegistry:
             next_action_hint="manual review",
         )
 
+    def validate_contract(self, contract: dict[str, Any] | None, execution_result: dict[str, Any]) -> ValidatorResult | None:
+        if not isinstance(contract, dict):
+            return None
+        expected_outputs = [str(item) for item in contract.get("expected_outputs", []) if str(item).strip()]
+        if not expected_outputs:
+            return None
+        runtime_paths = execution_result.get("runtime_paths", {}) if isinstance(execution_result, dict) else {}
+        missing: list[str] = []
+        for expected in expected_outputs:
+            candidates = self._resolve_candidate_paths(expected, runtime_paths)
+            if not any(path.exists() for path in candidates):
+                missing.append(expected)
+        ok = len(missing) == 0
+        return ValidatorResult(
+            status="success" if ok else "fail",
+            retryable=not ok,
+            reason="contract outputs satisfied" if ok else "missing contract outputs",
+            classification="success" if ok else "invalid_output",
+            next_action_hint="produce expected outputs",
+            suggested_next_action="produce missing outputs",
+            missing_outputs=missing,
+            remediation_options=["write_file", "run_command", "scaffold_project"] if missing else [],
+        )
+
 
 @dataclass(slots=True)
 class PlanningRepoManager:
@@ -385,10 +445,13 @@ class NodeExecutionRuntime:
         self.validators = ValidatorRegistry(workspace)
         self.workspace_analyzer = WorkspaceStateAnalyzer(workspace)
         self.planning = planning_manager
+        self.agent_registry = build_default_registry(emitter=self._emit)
         self.attempts: list[NodeAttempt] = []
         self.last_success_checkpoint = self._snapshot_workspace("initial")
         self.rollbacks: list[dict[str, Any]] = []
         self.consensus_attempts: dict[str, int] = {}
+        self.patch_journal: list[StepPatchJournalEntry] = []
+        self.workspace_state = WorkspaceState(goal_id=goal_id, current_working_directory=str(workspace))
 
     def _update_subflow(self, node_id: str, **fields: str) -> None:
         try:
@@ -480,6 +543,32 @@ class NodeExecutionRuntime:
         self.planning.append_llm_exchange("rollback", payload)
         return payload
 
+    def _restore_step_scoped(self, entry: StepPatchJournalEntry, reason: str) -> dict[str, Any]:
+        reverted = {"deleted": [], "restored": [], "policy": entry.operation_category}
+        if entry.operation_category in {"read_only", "test_run"}:
+            return {"reason": reason, "checkpoint": {"name": entry.checkpoint_id}, "reverted": reverted, "restore_mode": "step-scoped"}
+        if entry.operation_category in {"file_write", "scaffold", "external_side_effect"}:
+            for rel in entry.files_created:
+                path = self.workspace / rel
+                if path.exists():
+                    path.unlink(missing_ok=True)
+                    reverted["deleted"].append(rel)
+            for rel in entry.files_deleted + entry.files_modified:
+                # fallback to full checkpoint data when precise patch is unavailable
+                source = self.last_success_checkpoint.files.get(rel)
+                if source is not None:
+                    dst = self.workspace / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(source)
+                    reverted["restored"].append(rel)
+        if entry.operation_category == "dependency_install":
+            self.workspace_state.environment_notes.append("dependency install not reverted automatically")
+        if entry.operation_category == "process_start":
+            return self._restore_checkpoint(self.last_success_checkpoint, reason)
+        payload = {"reason": reason, "checkpoint": {"name": entry.checkpoint_id}, "reverted": reverted, "restore_mode": "step-scoped"}
+        self.planning.append_llm_exchange("rollback", payload)
+        return payload
+
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.event_callback:
             self.event_callback(event_type, payload)
@@ -501,10 +590,47 @@ class NodeExecutionRuntime:
             return {"type": action_type, "payload": {"command": node.description}}
         return {"type": action_type, "payload": {"command": node.description, "path": node.task_id}}
 
+    def _refresh_workspace_state(self, *, validator: ValidatorResult | None = None, command: str | None = None, command_ok: bool | None = None) -> None:
+        snapshot = self.workspace_analyzer.analyze(last_checkpoint_files=set(self.last_success_checkpoint.files.keys()))
+        self.workspace_state.current_working_directory = str(self.workspace)
+        self.workspace_state.known_directories = snapshot.directories
+        self.workspace_state.known_files = snapshot.files
+        self.workspace_state.created_files = snapshot.delta_since_checkpoint.get("created_or_changed", []) if snapshot.delta_since_checkpoint else []
+        self.workspace_state.deleted_files = snapshot.delta_since_checkpoint.get("removed", []) if snapshot.delta_since_checkpoint else []
+        self.workspace_state.artifacts = snapshot.artifacts
+        if validator is not None:
+            self.workspace_state.last_validation_result = asdict(validator)
+            self.workspace_state.unresolved_issues = [validator.reason] if validator.status != "success" else []
+        if command:
+            self.workspace_state.record_command(command, bool(command_ok))
+            if "mkdir " in command and any(part in self.workspace_state.known_directories for part in command.split()[1:]):
+                self.workspace_state.retry_constraints.append("do not recreate existing directories")
+        self._emit("WORKSPACE_STATE_UPDATED", {"goal_id": self.goal_id, "node_id": None, "state": asdict(self.workspace_state)})
+
+    def _hash_snapshot(self, files: dict[str, bytes]) -> str:
+        digest = sha256()
+        for key in sorted(files):
+            digest.update(key.encode("utf-8"))
+            digest.update(files[key])
+        return digest.hexdigest()
+
+    def _operation_category(self, action_type: str) -> str:
+        if action_type in {"read_file"}:
+            return "read_only"
+        if action_type in {"write_file"}:
+            return "file_write"
+        if action_type in {"scaffold_project"}:
+            return "scaffold"
+        if action_type in {"run_tests"}:
+            return "test_run"
+        return "external_side_effect" if action_type not in {"run_command"} else "process_start"
+
     def _default_replan(self, failed_action: dict[str, Any], validator: ValidatorResult) -> dict[str, Any]:
-        if failed_action.get("type") == "run_command" and validator.classification in {"missing_dependency", "plan_deficiency", "missing_project_root"}:
+        if failed_action.get("type") == "run_command" and validator.classification in {"missing_dependency", "missing_project_root", "plan_deficiency"}:
             payload = dict(failed_action.get("payload", {}))
             command = str(payload.get("command", "")).strip()
+            if validator.classification == "plan_deficiency" and "mkdir " in command:
+                return failed_action
             payload["command"] = command if command.endswith("|| true") else f"{command} || true"
             return {"type": "run_command", "payload": payload}
         return failed_action
@@ -579,22 +705,44 @@ class NodeExecutionRuntime:
 
             allowed, reason = self.policy.allow(action)
             if not allowed:
-                human = HumanTask(
-                    id=f"ht-{self.goal_id}-{node.task_id}",
-                    goal_id=self.goal_id,
-                    node_id=node.task_id,
-                    type="FIX_COMMAND",
-                    reason=reason,
-                    suggested_actions=["FIX_COMMAND", "CHOOSE_RESOLUTION", "OVERRIDE_NODE_DIRECTION", "RESUME_WITH_FEEDBACK"],
-                    current_state_snapshot={"attempt": attempt, "action": action},
-                    payload={"action": action},
-                    status="requires_human_review",
+                recovery = self.agent_registry.invoke(
+                    "recovery",
+                    AgentTask(task_id=f"{node.task_id}-recover-{attempt}", goal_id=self.goal_id, node_id=node.task_id, payload={"failed_action": action, "reason": reason}),
+                    {"workspace_state": asdict(self.workspace_state), "recent_attempts": [asdict(a) for a in attempt_history[-3:]]},
                 )
-                self._emit("VALIDATION_RESULT", {**base, "payload": {"status": "fail", "retryable": True, "reason": reason, "classification": "invalid_command", "next_action_hint": "generate corrected executable command"}})
-                self._update_subflow(node.task_id, validator="failed", consensus="running")
-                self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
-                self._emit("HUMAN_TASK_CREATED", {**base, "payload": asdict(human)})
-                return False, human, changed_dag
+                corrected_action = recovery.output.get("task", {}).get("corrected_action") if isinstance(recovery.output, dict) else None
+                if isinstance(corrected_action, dict):
+                    self._emit("REMEDIATION_PROPOSED", {**base, "payload": {"reason": reason, "corrected_action": corrected_action}})
+                    action = corrected_action
+                    allowed, reason = self.policy.allow(action)
+                if allowed:
+                    self._emit("REMEDIATION_APPLIED", {**base, "payload": {"node_id": node.task_id, "action": action}})
+                else:
+                    human = HumanTask(
+                        task_id=f"ht-{self.goal_id}-{node.task_id}",
+                        goal_id=self.goal_id,
+                        node_id=node.task_id,
+                        issue_type="FIX_COMMAND",
+                        type="FIX_COMMAND",
+                        summary="Command format requires correction",
+                        reason=reason,
+                        current_action=action,
+                        suggested_resolutions=[
+                            {"type": "APPROVE_SUGGESTED_FIX", "action": corrected_action},
+                            {"type": "EDIT_AND_SUBMIT_COMMAND"},
+                            {"type": "SEND_BACK_TO_RECOVERY_AGENT"},
+                        ],
+                        editable_fields=["command", "file_path", "file_content", "input_value"],
+                        suggested_actions=["FIX_COMMAND", "CHOOSE_RESOLUTION", "OVERRIDE_NODE_DIRECTION", "RESUME_WITH_FEEDBACK"],
+                        current_state_snapshot={"attempt": attempt, "action": action},
+                        payload={"action": action},
+                        status="requires_human_review",
+                    )
+                    self._emit("VALIDATION_RESULT", {**base, "payload": {"status": "fail", "retryable": True, "reason": reason, "classification": "invalid_command", "next_action_hint": "generate corrected executable command"}})
+                    self._update_subflow(node.task_id, validator="failed", consensus="running")
+                    self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
+                    self._emit("HUMAN_TASK_CREATED", {**base, "payload": asdict(human)})
+                    return False, human, changed_dag
 
             command = str(action.get("payload", {}).get("command", ""))
             if command and self.repeat_detector.is_repeated(command):
@@ -611,14 +759,38 @@ class NodeExecutionRuntime:
                     self.planning.append_llm_exchange("replanner", {"input": failure_payload, "output": decision})
                 continue
 
+            before_checkpoint = self._snapshot_workspace(f"{node.task_id}-before-{attempt}")
             result = self.executors.execute(action)
+            after_checkpoint = self._snapshot_workspace(f"{node.task_id}-after-{attempt}")
             self._emit("EXECUTION_OUTPUT", {**base, "payload": result})
             self._update_subflow(node.task_id, executor="completed", validator="running")
-            validator = self.validators.validate(
+            contract_validator = self.validators.validate_contract(node.contract.model_dump(mode="json") if node.contract else None, result)
+            validator = contract_validator or self.validators.validate(
                 node.title if node.title in {"file_exists", "command_success", "api_response", "build_success"} else "command_success",
                 {"path": action.get("payload", {}).get("path", node.task_id)},
                 result,
             )
+            if contract_validator:
+                self._emit("NODE_CONTRACT_UPDATED", {**base, "payload": {"node_id": node.task_id, "contract_validation": asdict(contract_validator)}})
+            command = str(action.get("payload", {}).get("command", "")).strip()
+            self._refresh_workspace_state(validator=validator, command=command, command_ok=(validator.status == "success"))
+            entry = StepPatchJournalEntry(
+                checkpoint_id=f"{node.task_id}-a{attempt}",
+                node_id=node.task_id,
+                attempt=attempt,
+                operation_category=self._operation_category(str(action.get("type", ""))),
+                files_created=sorted(set(after_checkpoint.files.keys()) - set(before_checkpoint.files.keys())),
+                files_modified=sorted([f for f in after_checkpoint.files.keys() if f in before_checkpoint.files and after_checkpoint.files[f] != before_checkpoint.files[f]]),
+                files_deleted=sorted(set(before_checkpoint.files.keys()) - set(after_checkpoint.files.keys())),
+                before_hash=self._hash_snapshot(before_checkpoint.files),
+                after_hash=self._hash_snapshot(after_checkpoint.files),
+                command_executed=command,
+                stdout=str(result.get("stdout", ""))[:2000],
+                stderr=str(result.get("stderr", ""))[:2000],
+                semantic_effect_summary=f"{action.get('type')} produced status={result.get('status')}",
+            )
+            self.patch_journal.append(entry)
+            self._emit("CHECKPOINT_SUMMARY_CREATED", {**base, "payload": asdict(entry)})
             self._emit("VALIDATION_RESULT", {**base, "payload": asdict(validator)})
             self._update_subflow(node.task_id, validator="completed" if validator.status == "success" else "failed")
 
@@ -697,19 +869,33 @@ class NodeExecutionRuntime:
                 action = (decision or {}).get("action")
             else:
                 action = self._default_replan(action, validator)
-            rollback = self._restore_checkpoint(
-                self.last_success_checkpoint,
-                f"retry requested after node failure: {node.task_id} attempt {attempt}",
-            )
+            latest_patch = self.patch_journal[-1] if self.patch_journal else None
+            if latest_patch:
+                rollback = self._restore_step_scoped(latest_patch, f"retry requested after node failure: {node.task_id} attempt {attempt}")
+            else:
+                rollback = self._restore_checkpoint(
+                    self.last_success_checkpoint,
+                    f"retry requested after node failure: {node.task_id} attempt {attempt}",
+                )
             self.rollbacks.append(rollback)
             self._emit("ROLLBACK_APPLIED", {**base, "payload": rollback})
 
         human = HumanTask(
-            id=f"ht-{self.goal_id}-{node.task_id}",
+            task_id=f"ht-{self.goal_id}-{node.task_id}",
             goal_id=self.goal_id,
             node_id=node.task_id,
+            issue_type="REVIEW_CONSENSUS_BRIEF",
             type="REVIEW_CONSENSUS_BRIEF",
+            summary="Retry budget exceeded for node",
             reason="retry budget exceeded",
+            current_action={"attempts": len(attempt_history)},
+            suggested_resolutions=[
+                {"type": "CHOOSE_RESOLUTION"},
+                {"type": "RETRY_NODE"},
+                {"type": "SKIP_NODE"},
+                {"type": "OVERRIDE_VALIDATOR"},
+            ],
+            editable_fields=["command", "input_value"],
             suggested_actions=["CHOOSE_RESOLUTION", "MARK_DEPENDENCY_TO_INSTALL", "INSERT_MANUAL_PREREQUISITE_NODE", "RESUME_WITH_FEEDBACK"],
             current_state_snapshot={"max_retries_per_node": self.max_attempts_per_node, "attempts": [asdict(a) for a in attempt_history]},
             payload={"max_retries_per_node": self.max_attempts_per_node, "attempts": [asdict(a) for a in attempt_history]},
@@ -750,13 +936,16 @@ class NodeExecutionRuntime:
                 {"node_id": a.node_id, "attempt": a.attempt, "action": a.action, "result": a.result, "validator": asdict(a.validator)}
                 for a in self.attempts
             ],
-            "human_tasks": [asdict(h) for h in human_tasks],
+            "human_tasks": [{**asdict(h), "id": h.task_id} for h in human_tasks],
             "dag_changed": dag_changed,
             "dag_version": self.dag_version,
             "dag": self.dag.model_dump(mode="json"),
             "workspace_state": final_snapshot.as_dict(),
+            "durable_workspace_state": asdict(self.workspace_state),
             "checkpoint": {"name": self.last_success_checkpoint.name, "created_at": self.last_success_checkpoint.created_at},
             "rollbacks": self.rollbacks,
+            "checkpoint_summaries": [asdict(entry) for entry in self.patch_journal],
+            "agents": self.agent_registry.list_agents(),
         }
 
 

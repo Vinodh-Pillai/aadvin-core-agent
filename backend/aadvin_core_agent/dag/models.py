@@ -31,6 +31,21 @@ class NodeSubflowState(BaseModel):
     ara: str = "idle"
 
 
+class NodeContract(BaseModel):
+    """Optional contract metadata for contract-aware validation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = ""
+    purpose: str = ""
+    owner_agent: str = "executor"
+    inputs: list[str] = Field(default_factory=list)
+    expected_outputs: list[str] = Field(default_factory=list)
+    validation_contract: dict[str, object] = Field(default_factory=dict)
+    recovery_policy: dict[str, object] = Field(default_factory=dict)
+    success_criteria: list[str] = Field(default_factory=list)
+
+
 class TaskNode(BaseModel):
     """Single DAG task definition."""
 
@@ -51,6 +66,7 @@ class TaskNode(BaseModel):
     blocked_reason: str | None = None
     preconditions: NodePreconditions = Field(default_factory=NodePreconditions)
     subflow: NodeSubflowState = Field(default_factory=NodeSubflowState)
+    contract: NodeContract | None = None
 
 
 class TaskDAG(BaseModel):
