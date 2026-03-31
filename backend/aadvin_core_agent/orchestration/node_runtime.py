@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import platform
 import re
+import shutil
 import subprocess
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -34,6 +35,14 @@ class NodeAttempt:
     action: dict[str, Any]
     result: dict[str, Any]
     validator: ValidatorResult
+
+
+@dataclass(slots=True)
+class WorkspaceCheckpoint:
+    name: str
+    files: dict[str, bytes]
+    dirs: set[str]
+    created_at: str
 
 
 @dataclass(slots=True)
@@ -129,7 +138,32 @@ class ExecutorRegistry:
         handler = self.executors.get(action_type)
         if not handler:
             return {"status": "error", "exit_code": 2, "stderr": f"Unknown action type: {action_type}"}
-        return handler(action.get("payload", {}))
+        payload = action.get("payload", {})
+        result = handler(payload)
+        return {**result, "runtime_paths": self.resolve_runtime_paths(payload, result)}
+
+    def resolve_runtime_paths(self, payload: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        provided = [str(p) for p in payload.get("project_roots", []) if str(p).strip()] if isinstance(payload.get("project_roots"), list) else []
+        result_path = str(result.get("path", "")).strip()
+        payload_path = str(payload.get("path", "")).strip()
+        candidates = provided[:]
+        if payload_path:
+            candidates.append(str((self.workspace / payload_path).resolve()))
+        if result_path:
+            candidates.append(str(Path(result_path).resolve()))
+        deduped: list[str] = []
+        for item in candidates:
+            if item and item not in deduped:
+                deduped.append(item)
+        primary = str(payload.get("primary_project_root", "")).strip() or (deduped[0] if deduped else str(self.workspace.resolve()))
+        return {
+            "goal_root": str(self.workspace.resolve()),
+            "project_roots": deduped or [str(self.workspace.resolve())],
+            "artifact_root": str((self.workspace / "artifacts").resolve()),
+            "primary_project_root": primary,
+            "working_directory": str(Path(payload.get("working_directory", self.workspace)).resolve()),
+            "workspace_binding": str(payload.get("workspace_binding", "goal_workspace")),
+        }
 
     def run_command(self, payload: dict[str, Any]) -> dict[str, Any]:
         command = str(payload.get("command", "")).strip()
@@ -183,14 +217,28 @@ class ValidatorRegistry:
             return "runtime_error"
         return "success"
 
+    def _resolve_candidate_paths(self, expected_path: str, runtime_paths: dict[str, Any]) -> list[Path]:
+        roots = runtime_paths.get("project_roots") if isinstance(runtime_paths, dict) else None
+        root_values = [str(r) for r in roots] if isinstance(roots, list) and roots else [str(self.workspace)]
+        expected = Path(expected_path) if expected_path else Path("")
+        candidates: list[Path] = []
+        for root in root_values:
+            base = Path(root)
+            candidate = expected if expected.is_absolute() else base / expected
+            candidates.append(candidate)
+        return candidates
+
     def validate(self, validator_type: str, expected: dict[str, Any], execution_result: dict[str, Any]) -> ValidatorResult:
+        runtime_paths = execution_result.get("runtime_paths", {}) if isinstance(execution_result, dict) else {}
         if validator_type == "file_exists":
-            path = self.workspace / str(expected.get("path", ""))
-            exists = path.exists()
+            expected_path = str(expected.get("path", "")).strip()
+            candidates = self._resolve_candidate_paths(expected_path, runtime_paths)
+            existing = [p for p in candidates if p.exists()]
+            exists = bool(existing)
             return ValidatorResult(
                 status="success" if exists else "fail",
                 retryable=not exists,
-                reason="file exists" if exists else f"missing file: {path}",
+                reason="file exists" if exists else f"missing file in any project root: {expected_path}",
                 classification="success" if exists else "invalid_output",
                 next_action_hint="write_file",
             )
@@ -312,6 +360,61 @@ class NodeExecutionRuntime:
         self.validators = ValidatorRegistry(workspace)
         self.planning = planning_manager
         self.attempts: list[NodeAttempt] = []
+        self.last_success_checkpoint = self._snapshot_workspace("initial")
+
+    def _snapshot_workspace(self, name: str) -> WorkspaceCheckpoint:
+        files: dict[str, bytes] = {}
+        dirs: set[str] = {""}
+        if self.workspace.exists():
+            for path in self.workspace.rglob("*"):
+                rel = str(path.relative_to(self.workspace))
+                if rel.startswith(".git"):
+                    continue
+                if path.is_dir():
+                    dirs.add(rel)
+                elif path.is_file():
+                    files[rel] = path.read_bytes()
+                    dirs.add(str(path.parent.relative_to(self.workspace)))
+        return WorkspaceCheckpoint(name=name, files=files, dirs=dirs, created_at=_utc_now())
+
+    def _restore_checkpoint(self, checkpoint: WorkspaceCheckpoint, reason: str) -> dict[str, Any]:
+        reverted = {"deleted": [], "restored": [], "mkdir": []}
+        if self.workspace.exists():
+            current_files = [p for p in self.workspace.rglob("*") if p.is_file()]
+            for file in current_files:
+                rel = str(file.relative_to(self.workspace))
+                if rel.startswith(".git"):
+                    continue
+                if rel not in checkpoint.files:
+                    file.unlink(missing_ok=True)
+                    reverted["deleted"].append(rel)
+        for rel, content in checkpoint.files.items():
+            path = self.workspace / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists() or path.read_bytes() != content:
+                path.write_bytes(content)
+                reverted["restored"].append(rel)
+        if self.workspace.exists():
+            current_dirs = sorted([p for p in self.workspace.rglob("*") if p.is_dir()], key=lambda p: len(str(p)), reverse=True)
+            for directory in current_dirs:
+                rel = str(directory.relative_to(self.workspace))
+                if rel.startswith(".git"):
+                    continue
+                if rel not in checkpoint.dirs:
+                    shutil.rmtree(directory, ignore_errors=True)
+                    reverted["deleted"].append(rel + "/")
+        for rel in sorted(checkpoint.dirs):
+            path = self.workspace / rel
+            if not path.exists():
+                path.mkdir(parents=True, exist_ok=True)
+                reverted["mkdir"].append(rel or ".")
+        payload = {
+            "reason": reason,
+            "checkpoint": {"name": checkpoint.name, "created_at": checkpoint.created_at},
+            "reverted": reverted,
+        }
+        self.planning.append_llm_exchange("rollback", payload)
+        return payload
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.event_callback:
@@ -389,6 +492,7 @@ class NodeExecutionRuntime:
                     status="requires_human_review",
                 )
                 self._emit("VALIDATION_RESULT", {**base, "payload": {"status": "fail", "retryable": True, "reason": reason, "classification": "invalid_command", "next_action_hint": "generate corrected executable command"}})
+                self.manager.mark_status(node.task_id, TaskStatus.BLOCKED)
                 self._emit("HUMAN_TASK_CREATED", {**base, "payload": asdict(human)})
                 return False, human, changed_dag
 
@@ -410,7 +514,7 @@ class NodeExecutionRuntime:
             self._emit("EXECUTION_OUTPUT", {**base, "payload": result})
             validator = self.validators.validate(
                 node.title if node.title in {"file_exists", "command_success", "api_response", "build_success"} else "command_success",
-                {"path": node.task_id},
+                {"path": action.get("payload", {}).get("path", node.task_id)},
                 result,
             )
             self._emit("VALIDATION_RESULT", {**base, "payload": asdict(validator)})
@@ -428,10 +532,16 @@ class NodeExecutionRuntime:
                 code_msg = f"[node:{node.task_id}] {node.title} - success"
                 self.planning.commit_planning(planning_msg)
                 self.planning.commit_code(code_msg)
+                self.last_success_checkpoint = self._snapshot_workspace(f"{node.task_id}-attempt-{attempt}")
+                self.planning.append_llm_exchange(
+                    "checkpoint",
+                    {"node_id": node.task_id, "attempt": attempt, "name": self.last_success_checkpoint.name, "created_at": self.last_success_checkpoint.created_at},
+                )
                 return True, None, changed_dag
 
             failure_payload = self._failure_payload(node=node, attempt=attempt, action=action, result=result, validator=validator)
             failure_payload["failure_classification"] = validator.classification
+            failure_payload["runtime_paths"] = result.get("runtime_paths", {})
             self.planning.append_llm_exchange("error_feedback", failure_payload)
 
             if not validator.retryable:
@@ -470,6 +580,11 @@ class NodeExecutionRuntime:
                 action = (decision or {}).get("action")
             else:
                 action = self._default_replan(action, validator)
+            rollback = self._restore_checkpoint(
+                self.last_success_checkpoint,
+                f"retry requested after node failure: {node.task_id} attempt {attempt}",
+            )
+            self._emit("ROLLBACK_APPLIED", {**base, "payload": rollback})
 
         human = HumanTask(
             id=f"ht-{self.goal_id}-{node.task_id}",

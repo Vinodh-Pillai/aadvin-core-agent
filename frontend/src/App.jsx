@@ -8,6 +8,7 @@ function parseRoute(pathname) {
   const parts = pathname.split('/').filter(Boolean);
   if (parts[0] === 'goals' && parts[1]) return { page: 'goalDetails', goalId: parts[1] };
   if (parts[0] === 'personas') return { page: 'personas', goalId: null };
+  if (parts[0] === 'config') return { page: 'config', goalId: null };
   return { page: 'goals', goalId: null };
 }
 
@@ -16,6 +17,16 @@ function statusClass(status) {
   if (status === 'in_progress') return 'status-running';
   if (status === 'paused-human-review') return 'status-timedout';
   return 'status-queued';
+}
+
+function stringifyCompact(value) {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value);
+  } catch (_e) {
+    return String(value);
+  }
 }
 
 export default function App() {
@@ -34,6 +45,8 @@ export default function App() {
   const [activePersona, setActivePersona] = useState(null);
   const [personaDraft, setPersonaDraft] = useState('');
   const [personaNote, setPersonaNote] = useState('');
+  const [configDraft, setConfigDraft] = useState(null);
+  const [selectedNode, setSelectedNode] = useState(null);
 
   const selectedGoal = useMemo(() => goals.find((g) => g.goal_id === selectedGoalId) || null, [goals, selectedGoalId]);
   const liveLogs = useMemo(() => (selectedGoalId ? (eventStore[selectedGoalId] || []) : []), [eventStore, selectedGoalId]);
@@ -43,6 +56,7 @@ export default function App() {
     setSelectedGoalId(goalId);
     if (nextPage === 'goalDetails' && goalId) window.history.replaceState({}, '', `/goals/${goalId}`);
     else if (nextPage === 'personas') window.history.replaceState({}, '', '/personas');
+    else if (nextPage === 'config') window.history.replaceState({}, '', '/config');
     else window.history.replaceState({}, '', '/');
   };
 
@@ -66,6 +80,12 @@ export default function App() {
     setPersonas(data.personas || []);
   };
 
+  const refreshConfig = async () => {
+    const res = await fetch(`${API_BASE}/api/config`);
+    if (!res.ok) return;
+    setConfigDraft(await res.json());
+  };
+
   const loadPersona = async (agentId) => {
     const res = await fetch(`${API_BASE}/api/personas/${agentId}`);
     if (!res.ok) return;
@@ -78,6 +98,7 @@ export default function App() {
   useEffect(() => {
     refreshGoals();
     refreshPersonas();
+    refreshConfig();
     if (route.goalId) loadGoalDetails(route.goalId);
   }, []);
 
@@ -93,13 +114,13 @@ export default function App() {
         if (!msg.goal_id) return;
         setEventStore((prev) => ({ ...prev, [msg.goal_id]: [msg, ...(prev[msg.goal_id] || [])].slice(0, 500) }));
         if (msg.goal_id === selectedGoalId) await loadGoalDetails(selectedGoalId);
-        setGoals((prev) => prev.map((g) => (g.goal_id === msg.goal_id && msg.payload?.status ? { ...g, status: msg.payload.status } : g)));
+        await refreshGoals(search);
       } catch (_e) {
         // ignore malformed websocket message
       }
     };
     return () => ws.close();
-  }, [selectedGoalId, activePersonaId, personaSearch]);
+  }, [selectedGoalId, activePersonaId, personaSearch, search]);
 
   useEffect(() => {
     const t = setTimeout(() => refreshGoals(search), 250);
@@ -183,21 +204,72 @@ export default function App() {
     await refreshPersonas(personaSearch);
   };
 
-  const dagNodes = (goalDetail?.goal?.dag?.tasks || []).map((t) => ({ id: t.task_id, label: `${t.task_id}: ${t.title}` }));
+  const saveConfig = async () => {
+    if (!configDraft) return;
+    const res = await fetch(`${API_BASE}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(configDraft)
+    });
+    if (!res.ok) return;
+    setConfigDraft(await res.json());
+  };
+
+  const dagNodes = useMemo(() => {
+    const tasks = goalDetail?.goal?.dag?.tasks || [];
+    const events = goalDetail?.events || [];
+    return tasks.map((t) => {
+      const iterations = goalDetail?.node_iterations?.[t.task_id] || [];
+      const latestIteration = iterations.length ? iterations[iterations.length - 1] : null;
+      const latestEvent = [...events].reverse().find((e) => e.node_id === t.task_id);
+      const evolutionHit = [...(goalDetail?.dag_evolution_log || [])].reverse().find((entry) => stringifyCompact(entry.reason).includes(t.task_id));
+      const resultPaths = latestIteration?.result?.runtime_paths || {};
+      return {
+        id: t.task_id,
+        data: {
+          label: `${t.task_id}`,
+          title: t.description || t.task_id,
+          nodeType: t.title,
+          agent: latestEvent?.payload?.active_role || latestEvent?.type || 'runtime',
+          planSummary: `Plan: ${t.description}`,
+          activitySummary: latestEvent?.payload?.summary || latestIteration?.validator?.reason || 'Awaiting execution',
+          latestAction: latestIteration?.action?.payload?.command || latestIteration?.result?.status,
+          changeReason: evolutionHit?.reason || null,
+          status: latestIteration?.validator?.status || t.status,
+          detail: {
+            nodeId: t.task_id,
+            objective: t.description,
+            nodeType: t.title,
+            currentActivity: latestEvent?.payload || latestIteration || null,
+            subRoles: latestEvent?.payload?.active_roles || [latestEvent?.payload?.active_role].filter(Boolean),
+            llmResponse: latestIteration?.action || null,
+            backendOutput: latestIteration?.result || null,
+            artifactRefs: resultPaths,
+            whyExists: evolutionHit?.reason || 'Original plan node',
+            changedReason: evolutionHit?.reason || null,
+            validator: latestIteration?.validator || null
+          }
+        }
+      };
+    });
+  }, [goalDetail]);
+
   const dagEdges = (goalDetail?.goal?.dag?.tasks || []).flatMap((t) => (t.depends_on || []).map((dep) => ({ source: dep, target: t.task_id })));
 
   return (
     <main className="app-shell">
       <header className="top-nav glossy-panel">
         <h1>AadVin Core Agent Runtime</h1>
-        <nav className="nav-links">
+        <nav className="nav-links" aria-label="Primary navigation">
+          <button className="btn-secondary" onClick={() => goTo('goals')}>Home</button>
           <button className="btn-secondary" onClick={() => goTo('goals')}>Goals</button>
           <button className="btn-secondary" onClick={() => goTo('personas')}>Persona Management</button>
+          <button className="btn-secondary" onClick={() => goTo('config')}>Configuration</button>
         </nav>
       </header>
 
       {page === 'goals' && (
-        <section className="grid-layout">
+        <section className="grid-layout with-header-offset">
           <section className="glossy-panel card">
             <h2>Create Goal</h2>
             <form className="goal-form" onSubmit={createGoal}>
@@ -213,7 +285,10 @@ export default function App() {
               {goals.map((goal) => (
                 <li key={goal.goal_id}>
                   <div className="goal-item glossy-panel">
-                    <button className="btn-secondary" onClick={() => goTo('goalDetails', goal.goal_id)}>{goal.title}</button>
+                    <div>
+                      <button className="btn-secondary" onClick={() => goTo('goalDetails', goal.goal_id)}>{goal.title}</button>
+                      <p className="muted current-process">{goal.processing_summary || 'Awaiting execution.'}</p>
+                    </div>
                     <span className={`status-pill ${statusClass(goal.status)}`}>{goal.status}</span>
                     <button onClick={() => deleteGoal(goal.goal_id)}>Delete</button>
                   </div>
@@ -225,7 +300,7 @@ export default function App() {
       )}
 
       {page === 'goalDetails' && (
-        <section className="detail-layout">
+        <section className="detail-layout with-header-offset">
           <section className="glossy-panel card">
             <h2>/goals/:goalId</h2>
             {!selectedGoal ? <p className="muted">Select a goal.</p> : (
@@ -233,7 +308,7 @@ export default function App() {
                 <p><strong>{selectedGoal.title}</strong> — {selectedGoal.description}</p>
                 <button className="btn" onClick={runGoal}>Run Goal</button>
                 <h3>DAG</h3>
-                <TaskGraph nodes={dagNodes} edges={dagEdges} />
+                <TaskGraph nodes={dagNodes} edges={dagEdges} onNodeClick={(node) => setSelectedNode(node.data?.detail || null)} />
                 <h3>Node Introspection Feed</h3>
                 <div className="event-log">
                   <pre>{JSON.stringify(goalDetail?.node_iterations || {}, null, 2)}</pre>
@@ -242,6 +317,24 @@ export default function App() {
             )}
           </section>
           <section className="glossy-panel card">
+            <h2>Node Detail</h2>
+            {!selectedNode ? <p className="muted">Click a DAG node to inspect runtime details.</p> : (
+              <div className="event-log tall">
+                <p><strong>Node:</strong> {selectedNode.nodeId}</p>
+                <p><strong>Purpose:</strong> {selectedNode.objective}</p>
+                <p><strong>Type:</strong> {selectedNode.nodeType}</p>
+                <p><strong>Current Activity:</strong> {stringifyCompact(selectedNode.currentActivity)}</p>
+                <p><strong>Active Sub-roles:</strong> {stringifyCompact(selectedNode.subRoles)}</p>
+                <p><strong>Latest LLM Response:</strong></p>
+                <pre>{JSON.stringify(selectedNode.llmResponse, null, 2)}</pre>
+                <p><strong>Latest Backend Output:</strong></p>
+                <pre>{JSON.stringify(selectedNode.backendOutput, null, 2)}</pre>
+                <p><strong>Related Artifacts/Paths:</strong></p>
+                <pre>{JSON.stringify(selectedNode.artifactRefs, null, 2)}</pre>
+                <p><strong>Why This Node Exists:</strong> {selectedNode.whyExists}</p>
+                {selectedNode.changedReason ? <p><strong>Changes During Execution:</strong> {selectedNode.changedReason}</p> : null}
+              </div>
+            )}
             <h2>Runtime timeline</h2>
             <div className="event-log tall">
               {liveLogs.map((l, idx) => (
@@ -256,7 +349,7 @@ export default function App() {
       )}
 
       {page === 'personas' && (
-        <section className="detail-layout">
+        <section className="detail-layout with-header-offset">
           <section className="glossy-panel card">
             <h2>Persona Management</h2>
             <input placeholder="Search personas" value={personaSearch} onChange={(e) => setPersonaSearch(e.target.value)} />
@@ -266,6 +359,7 @@ export default function App() {
                   <div className="goal-item glossy-panel">
                     <button className="btn-secondary" onClick={() => loadPersona(persona.agent_id)}>{persona.display_name}</button>
                     <span className="status-pill status-running">v{persona.version}</span>
+                    <span className="status-pill status-progressing">{persona.is_active ? 'active version' : 'historical'}</span>
                     <span className="muted">{persona.status}</span>
                   </div>
                 </li>
@@ -276,7 +370,8 @@ export default function App() {
             <h2>Persona Detail / Editor</h2>
             {!activePersona ? <p className="muted">Select a persona to inspect version history and edit fields.</p> : (
               <>
-                <p><strong>{activePersona.display_name}</strong> • {activePersona.agent_id}</p>
+                <p><strong>{activePersona.display_name}</strong> • {activePersona.agent_id} • v{activePersona.version}</p>
+                <p className="muted">Status: {activePersona.status} • Tier: {activePersona.tier || 'n/a'} • Role: {activePersona.role_summary || 'n/a'}</p>
                 <textarea className="editor" value={personaDraft} onChange={(e) => setPersonaDraft(e.target.value)} />
                 <input placeholder="Change note" value={personaNote} onChange={(e) => setPersonaNote(e.target.value)} />
                 <div className="action-row">
@@ -286,13 +381,43 @@ export default function App() {
                 <div className="event-log">
                   {(activePersona.history || []).map((item) => (
                     <div key={`${item.version}-${item.created_at}`} className="activity-item">
-                      <p>v{item.version} • {item.status} • {item.is_active ? 'active' : 'inactive'} • {item.change_note}</p>
-                      <button onClick={() => rollbackPersona(item.version)}>Rollback to v{item.version}</button>
+                      <p>v{item.version} • {item.status} • {item.is_active ? 'active version' : 'historical'} • {item.change_note}</p>
+                      <button onClick={() => rollbackPersona(item.version)}>Apply v{item.version}</button>
                     </div>
                   ))}
                 </div>
               </>
             )}
+          </section>
+        </section>
+      )}
+
+      {page === 'config' && (
+        <section className="grid-layout with-header-offset">
+          <section className="glossy-panel card">
+            <h2>Configuration</h2>
+            {!configDraft ? <p className="muted">Loading configuration…</p> : (
+              <div className="settings-grid">
+                <label>Provider
+                  <input value={configDraft.llm.provider_type} onChange={(e) => setConfigDraft((prev) => ({ ...prev, llm: { ...prev.llm, provider_type: e.target.value } }))} />
+                </label>
+                <label>Model
+                  <input value={configDraft.llm.model_name} onChange={(e) => setConfigDraft((prev) => ({ ...prev, llm: { ...prev.llm, model_name: e.target.value } }))} />
+                </label>
+                <label>Endpoint URL
+                  <input value={configDraft.llm.endpoint_url} onChange={(e) => setConfigDraft((prev) => ({ ...prev, llm: { ...prev.llm, endpoint_url: e.target.value } }))} />
+                </label>
+                <label>Timeout
+                  <input type="number" value={configDraft.llm.timeout} onChange={(e) => setConfigDraft((prev) => ({ ...prev, llm: { ...prev.llm, timeout: Number(e.target.value) } }))} />
+                </label>
+                <label>Max retries per task
+                  <input type="number" value={configDraft.execution.max_retries_per_task} onChange={(e) => setConfigDraft((prev) => ({ ...prev, execution: { ...prev.execution, max_retries_per_task: Number(e.target.value) } }))} />
+                </label>
+              </div>
+            )}
+            <div className="settings-actions">
+              <button className="btn" onClick={saveConfig}>Save Configuration</button>
+            </div>
           </section>
         </section>
       )}

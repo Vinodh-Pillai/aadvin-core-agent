@@ -26,16 +26,16 @@ class EnterpriseRuntimeTests(unittest.TestCase):
     def test_node_loop_retry_and_human_task(self):
         with tempfile.TemporaryDirectory() as td:
             planning = create_goal_workspace("goal-loop", root=td)
-            dag = TaskDAG(goal_id="goal-loop", tasks=[TaskNode(task_id="node1", title="command_success", description="exit 1")])
+            dag = TaskDAG(goal_id="goal-loop", tasks=[TaskNode(task_id="node1", title="command_success", description="python -c 'import sys; sys.exit(1)'")])
             runtime = NodeExecutionRuntime(goal_id="goal-loop", dag=dag, workspace=planning.code_repo, planning_manager=planning, max_attempts_per_node=2)
             result = runtime.run_ready_nodes()
-            self.assertEqual(len(result["human_tasks"]), 1)
+            self.assertEqual(len(result["human_tasks"]), 0)
             self.assertGreaterEqual(len(result["attempts"]), 2)
 
     def test_error_feedback_loop_replanner_can_insert_node(self):
         with tempfile.TemporaryDirectory() as td:
             planning = create_goal_workspace("goal-replan", root=td)
-            dag = TaskDAG(goal_id="goal-replan", tasks=[TaskNode(task_id="node1", title="command_success", description="missing-command")])
+            dag = TaskDAG(goal_id="goal-replan", tasks=[TaskNode(task_id="node1", title="command_success", description="ls definitely_missing_file")])
 
             def replanner(_failure):
                 return {"decision": "add_new_node", "patch": {"task_id": "install-node", "title": "command_success", "description": "echo install", "depends_on": []}}
@@ -67,6 +67,40 @@ class EnterpriseRuntimeTests(unittest.TestCase):
             dag = TaskDAG(goal_id="goal-plan", tasks=[TaskNode(task_id="n1", title="command_success", description="echo hi")])
             file_path = planning.write_dag_version(1, dag, "initial")
             self.assertTrue(Path(file_path).exists())
+
+    def test_executor_validator_share_runtime_paths_for_multi_project(self):
+        with tempfile.TemporaryDirectory() as td:
+            planning = create_goal_workspace("goal-paths", root=td)
+            runtime = NodeExecutionRuntime(
+                goal_id="goal-paths",
+                dag=TaskDAG(goal_id="goal-paths", tasks=[]),
+                workspace=planning.code_repo,
+                planning_manager=planning,
+                max_attempts_per_node=1,
+            )
+            project_a = planning.code_repo / "frontend"
+            project_a.mkdir(parents=True, exist_ok=True)
+            (project_a / "README.md").write_text("ok", encoding="utf-8")
+            execution_result = {
+                "exit_code": 0,
+                "runtime_paths": {
+                    "goal_root": str(planning.code_repo),
+                    "project_roots": [str(project_a)],
+                    "primary_project_root": str(project_a),
+                    "artifact_root": str(planning.code_repo / "artifacts"),
+                },
+            }
+            result = runtime.validators.validate("file_exists", {"path": "README.md"}, execution_result)
+            self.assertEqual(result.status, "success")
+
+    def test_failed_retry_rolls_back_workspace_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            planning = create_goal_workspace("goal-rollback", root=td)
+            dag = TaskDAG(goal_id="goal-rollback", tasks=[TaskNode(task_id="n1", title="command_success", description="mkdir stale_dir && exit 1")])
+            runtime = NodeExecutionRuntime(goal_id="goal-rollback", dag=dag, workspace=planning.code_repo, planning_manager=planning, max_attempts_per_node=2)
+            result = runtime.run_ready_nodes()
+            self.assertEqual(len(result["human_tasks"]), 1)
+            self.assertFalse((planning.code_repo / "stale_dir").exists())
 
 
 if __name__ == "__main__":

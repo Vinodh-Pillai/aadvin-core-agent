@@ -25,8 +25,13 @@ body {
 }
 
 .top-nav {
-  position: sticky;
-  top: 0.5rem;
+  position: fixed;
+  top: 0.6rem;
+  left: 1rem;
+  right: 1rem;
+  max-width: 1500px;
+  margin: 0 auto;
+  min-height: 68px;
   z-index: 20;
   display: flex;
   align-items: center;
@@ -37,6 +42,7 @@ body {
 
 .top-nav h1 { margin: 0; font-size: 1.05rem; }
 .nav-links { display: flex; gap: 0.5rem; }
+.with-header-offset { padding-top: 5rem; }
 
 .glossy-panel {
   border: 1px solid rgba(96, 165, 250, 0.32);
@@ -121,6 +127,19 @@ input, textarea, select, button {
 .event-log pre { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
 .action-row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.4rem; }
 .editor { min-height: 260px; width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.dag-node {
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.95), rgba(17, 24, 39, 0.96));
+  border: 1px solid rgba(96, 165, 250, 0.3);
+  border-radius: 12px;
+  padding: 0.55rem 0.65rem;
+  width: 100%;
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.5);
+}
+.dag-node-header { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.dag-chip { font-size: 0.7rem; border-radius: 999px; border: 1px solid rgba(96, 165, 250, 0.5); padding: 0.15rem 0.45rem; text-transform: uppercase; }
+.dag-sub { margin: 0.2rem 0 0.35rem; color: #bfdbfe; font-size: 0.76rem; }
+.dag-line { margin: 0.15rem 0; font-size: 0.75rem; color: #e2e8f0; }
+.dag-line span { color: #93c5fd; }
 
 .settings-actions { margin-top: 0.65rem; display: flex; justify-content: flex-end; }
 .review-panel { margin-top: 0.8rem; border: 1px solid rgba(250, 204, 21, 0.35); border-radius: 12px; padding: 0.7rem; background: rgba(30, 41, 59, 0.55); }
@@ -134,5 +153,6 @@ input, textarea, select, button {
   .detail-layout,
   .settings-grid { grid-template-columns: 1fr; }
   .hero { flex-direction: column; align-items: flex-start; }
-  .top-nav { position: static; }
+  .top-nav { left: 0.5rem; right: 0.5rem; }
+  .with-header-offset { padding-top: 5.3rem; }
 }
