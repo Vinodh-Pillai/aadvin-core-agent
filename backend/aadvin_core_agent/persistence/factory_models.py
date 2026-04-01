@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Index, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from aadvin_core_agent.persistence.database import Base
@@ -43,6 +43,64 @@ class GoalRunRecord(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="")
     latest_compaction_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class TeamRecord(Base):
+    __tablename__ = "factory_teams"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("factory_projects.id"), index=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    coordination_policy_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    shared_memory_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class PersonaRecord(Base):
+    __tablename__ = "factory_personas"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    purpose: Mapped[str] = mapped_column(Text, default="")
+    behavior_style: Mapped[str] = mapped_column(String(128), default="balanced")
+    operating_constraints_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    escalation_tendencies_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    artifact_expectations_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    quality_bar: Mapped[str] = mapped_column(String(64), default="standard")
+    domain_specialization_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    examples_playbook_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    default_model_strategy_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    default_tool_strategy_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    editable: Mapped[bool] = mapped_column(Boolean, default=True)
+    version: Mapped[int] = mapped_column(Integer, default=1, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class AgentRecord(Base):
+    __tablename__ = "factory_agents"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    team_id: Mapped[str] = mapped_column(ForeignKey("factory_teams.id"), index=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    persona_id: Mapped[str | None] = mapped_column(ForeignKey("factory_personas.id"), nullable=True)
+    role: Mapped[str] = mapped_column(String(64), index=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    capabilities_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    allowed_tool_ids_json: Mapped[list] = mapped_column(JSON, default=list)
+    blocked_tool_ids_json: Mapped[list] = mapped_column(JSON, default=list)
+    provider_profile_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cost_profile_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    latency_profile_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    confidence_profile_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=1)
+    scheduling_affinity_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    memory_scope_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    policy_scope_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    state: Mapped[str] = mapped_column(String(64), default="idle", index=True)
+    metrics_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class FactoryTaskRecord(Base):
@@ -96,6 +154,93 @@ class FactoryEventRecord(Base):
     emitted_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class ArtifactRecord(Base):
+    __tablename__ = "factory_artifacts"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    goal_run_id: Mapped[str] = mapped_column(String(64), index=True)
+    producer_task_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    artifact_type: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str] = mapped_column(Text, default="")
+    storage_uri: Mapped[str] = mapped_column(Text)
+    mime_type: Mapped[str] = mapped_column(String(128), default="application/octet-stream")
+    content_hash: Mapped[str] = mapped_column(String(128), index=True)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    semantic_tags_json: Mapped[list] = mapped_column(JSON, default=list)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    supersedes_artifact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class EvidenceRecord(Base):
+    __tablename__ = "factory_evidence"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    goal_run_id: Mapped[str] = mapped_column(String(64), index=True)
+    task_id: Mapped[str] = mapped_column(String(64), index=True)
+    evidence_type: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    source_artifact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    validator_name: Mapped[str] = mapped_column(String(128))
+    summary: Mapped[str] = mapped_column(Text, default="")
+    machine_readable_payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class WorkspaceRecord(Base):
+    __tablename__ = "factory_workspaces"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    root_path: Mapped[str] = mapped_column(Text)
+    execution_backend_type: Mapped[str] = mapped_column(String(64), default="local")
+    current_branch: Mapped[str] = mapped_column(String(128), default="main")
+    current_worktree_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sandbox_mode: Mapped[str] = mapped_column(String(64), default="workspace-write")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class RuntimeSessionRecord(Base):
+    __tablename__ = "factory_sessions"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    goal_run_id: Mapped[str] = mapped_column(String(64), index=True)
+    agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    workspace_id: Mapped[str] = mapped_column(String(64), index=True)
+    session_type: Mapped[str] = mapped_column(String(64), default="shell")
+    cwd: Mapped[str] = mapped_column(Text)
+    environment_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="created")
+    transcript_artifact_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resumed_from_session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
+class PermissionRequestRecord(Base):
+    __tablename__ = "factory_permission_requests"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), index=True)
+    goal_run_id: Mapped[str] = mapped_column(String(64), index=True)
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    request_type: Mapped[str] = mapped_column(String(64), index=True)
+    reason: Mapped[str] = mapped_column(Text)
+    urgency: Mapped[str] = mapped_column(String(32), default="normal")
+    recommended_action: Mapped[str] = mapped_column(Text, default="")
+    options_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    evidence_context_artifact_ids_json: Mapped[list] = mapped_column(JSON, default=list)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="open")
+    resolved_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resolution_payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+
 Index("ix_factory_tasks_run_status", FactoryTaskRecord.goal_run_id, FactoryTaskRecord.status)
 Index("ix_factory_events_run_time", FactoryEventRecord.goal_run_id, FactoryEventRecord.emitted_at)
 Index("ix_factory_dependency_task", FactoryTaskDependencyRecord.task_id, FactoryTaskDependencyRecord.depends_on_task_id)
+Index("ix_factory_artifacts_task_type", ArtifactRecord.project_id, ArtifactRecord.producer_task_id, ArtifactRecord.artifact_type)
+Index("ix_factory_evidence_task_status", EvidenceRecord.task_id, EvidenceRecord.evidence_type, EvidenceRecord.status)
+Index("ix_factory_permissions_unresolved", PermissionRequestRecord.status, PermissionRequestRecord.project_id, PermissionRequestRecord.goal_run_id)
