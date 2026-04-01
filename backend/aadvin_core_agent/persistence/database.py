@@ -111,6 +111,8 @@ class StateLog(Base):
 
 
 def make_session_factory(db_url: str = "sqlite:///aadvin_core_agent.db"):
+    # ensure extended factory tables are registered
+    import aadvin_core_agent.persistence.factory_models  # noqa: F401
     engine = create_engine(db_url, future=True)
     Base.metadata.create_all(engine)
     return sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
