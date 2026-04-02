@@ -6,6 +6,7 @@ const API_BASE = 'http://127.0.0.1:8000';
 
 function parseRoute(pathname) {
   const parts = pathname.split('/').filter(Boolean);
+  if (parts[0] === 'factory') return { page: 'factory', goalId: null };
   if (parts[0] === 'goals' && parts[1]) return { page: 'goalDetails', goalId: parts[1] };
   if (parts[0] === 'personas') return { page: 'personas', goalId: null };
   if (parts[0] === 'config') return { page: 'config', goalId: null };
@@ -47,6 +48,7 @@ export default function App() {
   const [personaNote, setPersonaNote] = useState('');
   const [configDraft, setConfigDraft] = useState(null);
   const [selectedNode, setSelectedNode] = useState(null);
+  const [factoryProjects, setFactoryProjects] = useState([]);
 
   const selectedGoal = useMemo(() => goals.find((g) => g.goal_id === selectedGoalId) || null, [goals, selectedGoalId]);
   const liveLogs = useMemo(() => (selectedGoalId ? (eventStore[selectedGoalId] || []) : []), [eventStore, selectedGoalId]);
@@ -56,6 +58,7 @@ export default function App() {
     setSelectedGoalId(goalId);
     if (nextPage === 'goalDetails' && goalId) window.history.replaceState({}, '', `/goals/${goalId}`);
     else if (nextPage === 'personas') window.history.replaceState({}, '', '/personas');
+    else if (nextPage === 'factory') window.history.replaceState({}, '', '/factory');
     else if (nextPage === 'config') window.history.replaceState({}, '', '/config');
     else window.history.replaceState({}, '', '/');
   };
@@ -86,6 +89,13 @@ export default function App() {
     setConfigDraft(await res.json());
   };
 
+  const refreshFactoryProjects = async () => {
+    const res = await fetch(`${API_BASE}/api/factory/projects`);
+    if (!res.ok) return;
+    const data = await res.json();
+    setFactoryProjects(data.projects || []);
+  };
+
   const loadPersona = async (agentId) => {
     const res = await fetch(`${API_BASE}/api/personas/${agentId}`);
     if (!res.ok) return;
@@ -99,6 +109,7 @@ export default function App() {
     refreshGoals();
     refreshPersonas();
     refreshConfig();
+    refreshFactoryProjects();
     if (route.goalId) loadGoalDetails(route.goalId);
   }, []);
 
@@ -262,11 +273,35 @@ export default function App() {
         <h1>AadVin Core Agent Runtime</h1>
         <nav className="nav-links" aria-label="Primary navigation">
           <button className="btn-secondary" onClick={() => goTo('goals')}>Home</button>
+          <button className="btn-secondary" onClick={() => goTo('factory')}>Factory</button>
           <button className="btn-secondary" onClick={() => goTo('goals')}>Goals</button>
           <button className="btn-secondary" onClick={() => goTo('personas')}>Persona Management</button>
           <button className="btn-secondary" onClick={() => goTo('config')}>Configuration</button>
         </nav>
       </header>
+
+      {page === 'factory' && (
+        <section className="grid-layout with-header-offset">
+          <section className="glossy-panel card">
+            <h2>Factory Projects</h2>
+            <p className="muted">Unified control-plane path for project and runtime session management.</p>
+            <ul className="goal-list" style={{ marginTop: 10 }}>
+              {factoryProjects.map((project) => (
+                <li key={project.id}>
+                  <div className="goal-item glossy-panel">
+                    <div>
+                      <strong>{project.name}</strong>
+                      <p className="muted">{project.goal}</p>
+                    </div>
+                    <span className={`status-pill ${statusClass(project.status)}`}>{project.status}</span>
+                    <span className="status-pill status-running">{project.permission_posture}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </section>
+      )}
 
       {page === 'goals' && (
         <section className="grid-layout with-header-offset">
