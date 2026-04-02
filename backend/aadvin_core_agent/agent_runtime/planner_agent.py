@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from .base import BaseAgent
-from .models import AgentResult, AgentTask
+from .base import LLMBackedAgent
 
 
-class PlannerAgent(BaseAgent):
-    def run(self, task: AgentTask, context: dict):
-        payload = {"task": task.payload, "context_keys": sorted(context.keys())}
-        return AgentResult(status="ok", output=payload, summary=f"{self.id} completed task {task.task_id}")
+class PlannerAgent(LLMBackedAgent):
+    def __init__(self, **kwargs):
+        super().__init__(
+            output_schema={"required": ["dag_patch", "research_tasks"]},
+            **kwargs,
+        )
