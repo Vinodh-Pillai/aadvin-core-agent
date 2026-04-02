@@ -1,12 +1,13 @@
-"""Persistent shell session manager with command transcript persistence."""
+"""Persistent shell session manager with robust stdout/stderr draining."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import sqlite3
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -111,29 +112,70 @@ class PersistentShellManager:
             status="running",
         )
         async with session.lock:
-            assert session.process.stdin and session.process.stdout
-            session.process.stdin.write(f"{command}\necho {marker}:$?\n".encode())
+            assert session.process.stdin and session.process.stdout and session.process.stderr
+            cmd = f"{{ {command}; }}\n__aadvin_ec=$?\nprintf '{marker}:%s\\n' \"$__aadvin_ec\"\n"
+            session.process.stdin.write(cmd.encode())
             await session.process.stdin.drain()
-            lines: list[str] = []
+
+            stdout_lines: list[str] = []
+            stderr_lines: list[str] = []
             exit_code = 1
-            async def _read_until_marker() -> None:
+            done = asyncio.Event()
+
+            async def _drain_stdout() -> None:
                 nonlocal exit_code
-                while True:
+                while not done.is_set():
                     line = await session.process.stdout.readline()
                     if not line:
                         break
                     decoded = line.decode(errors="replace").rstrip("\n")
                     if decoded.startswith(marker + ":"):
-                        exit_code = int(decoded.split(":", 1)[1] or 1)
+                        try:
+                            exit_code = int(decoded.split(":", 1)[1])
+                        except ValueError:
+                            exit_code = 1
+                        done.set()
                         break
-                    lines.append(decoded)
+                    stdout_lines.append(decoded)
 
-            await asyncio.wait_for(_read_until_marker(), timeout=timeout_ms / 1000)
+            async def _drain_stderr() -> None:
+                while not done.is_set():
+                    line = await session.process.stderr.readline()
+                    if not line:
+                        break
+                    stderr_lines.append(line.decode(errors="replace").rstrip("\n"))
+
+            stdout_task = asyncio.create_task(_drain_stdout())
+            stderr_task = asyncio.create_task(_drain_stderr())
+            try:
+                await asyncio.wait_for(done.wait(), timeout=timeout_ms / 1000)
+            except asyncio.TimeoutError:
+                await self.cancel_command(session_id)
+                invocation.status = "timeout"
+            finally:
+                done.set()
+                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+
             invocation.ended_at = _utc_now()
             invocation.exit_code = exit_code
-            invocation.status = "completed" if exit_code == 0 else "failed"
-            self._persist_invocation(invocation, stdout="\n".join(lines), stderr="")
+            if invocation.status != "timeout":
+                invocation.status = "completed" if exit_code == 0 else "failed"
+            self._persist_invocation(invocation, stdout="\n".join(stdout_lines), stderr="\n".join(stderr_lines))
         return invocation
+
+    async def cancel_command(self, session_id: str) -> None:
+        session = self.sessions.get(session_id)
+        if session is None:
+            return
+        proc = session.process
+        if proc.returncode is not None:
+            return
+        proc.send_signal(signal.SIGINT)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
 
     def _persist_invocation(self, invocation: CommandInvocation, stdout: str, stderr: str) -> None:
         with self._conn() as conn:
@@ -156,7 +198,7 @@ class PersistentShellManager:
                     1 if invocation.approval_required else 0,
                     invocation.approval_request_id,
                     stdout,
-                    stderr,
+                    stderr if stderr else None,
                 ),
             )
 
