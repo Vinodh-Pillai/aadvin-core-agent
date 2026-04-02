@@ -13,12 +13,15 @@ from pathlib import Path
 from typing import Any
 
 from aadvin_core_agent.core.config import LLMProviderConfig
+from aadvin_core_agent.contracts.event_envelope import EventEnvelope
 from aadvin_core_agent.dag.models import TaskDAG, TaskNode
+from aadvin_core_agent.events.event_store import EventStore
 from aadvin_core_agent.llm.prompts import MachineContext, build_system_prompt
 from aadvin_core_agent.llm.service import LLMService
 from aadvin_core_agent.orchestration.executor import default_runtime
 from aadvin_core_agent.orchestration.node_runtime import NodeExecutionRuntime, create_goal_workspace
 from aadvin_core_agent.persistence.database import DAGVersion, HumanTaskRecord, NodeAttemptRecord, make_session_factory
+from aadvin_core_agent.persistence.factory_models import GoalRunRecord, NodeAgentRegistrationRecord, ProjectRecord
 from aadvin_core_agent.personas import PersonaRegistry
 from aadvin_core_agent.streaming.ws_hub import WebSocketHub
 
@@ -199,12 +202,37 @@ def create_api_app() -> Any:
         version: int
         actor: str = "ui"
 
+    class FactoryProjectCreateRequest(BaseModel):
+        name: str = Field(min_length=1)
+        goal: str = Field(min_length=1)
+        description: str = ""
+        business_context: dict[str, Any] = Field(default_factory=dict)
+        technical_preferences: dict[str, Any] = Field(default_factory=dict)
+        architecture_preferences: dict[str, Any] = Field(default_factory=dict)
+        deployment_preferences: dict[str, Any] = Field(default_factory=dict)
+        provider_preferences: dict[str, Any] = Field(default_factory=dict)
+        permission_posture: str = "autonomous"
+        advanced_policy_json: dict[str, Any] = Field(default_factory=dict)
+
+    class FactoryRunCreateRequest(BaseModel):
+        user_action: str = "user_requested_run"
+        root_goal_text: str | None = None
+
+    class NodeAgentRegisterRequest(BaseModel):
+        node_id: str = Field(min_length=1)
+        name: str = Field(min_length=1)
+        capabilities_json: dict[str, Any] = Field(default_factory=dict)
+        tools_json: dict[str, Any] = Field(default_factory=dict)
+        endpoint_url: str = ""
+        auth_config_json: dict[str, Any] = Field(default_factory=dict)
+
     app = FastAPI(title="AadVin Core Agent")
     app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
     hub = WebSocketHub()
     runtime = default_runtime()
     llm_service = LLMService()
     session_factory = make_session_factory()
+    event_store = EventStore(session_factory)
     persona_registry = PersonaRegistry(session_factory)
     persona_registry.ensure_defaults()
     goals: dict[str, dict[str, Any]] = {}
@@ -695,6 +723,137 @@ def create_api_app() -> Any:
         await _emit(goal_id, "GOAL_COMPLETED" if goal["status"] == "completed" else "NODE_FAILED", result["dag_version"], None, None, {"status": goal["status"]})
         return {"goal_id": goal_id, "status": goal["status"], "attempt_count": len(result["attempts"]), "human_task_count": len(result["human_tasks"]), "dag_version": result["dag_version"]}
 
+    @app.get("/api/factory/projects")
+    async def list_factory_projects() -> dict:
+        with session_factory() as session:
+            rows = session.query(ProjectRecord).order_by(ProjectRecord.created_at.desc()).all()
+            return {
+                "projects": [
+                    {
+                        "id": row.id,
+                        "name": row.name,
+                        "goal": row.goal,
+                        "description": row.description,
+                        "status": row.status,
+                        "permission_posture": (row.business_context or {}).get("permission_posture", "autonomous"),
+                        "created_at": row.created_at.isoformat() if row.created_at else None,
+                    }
+                    for row in rows
+                ]
+            }
+
+    @app.post("/api/factory/projects")
+    async def create_factory_project(payload: FactoryProjectCreateRequest = Body(...)) -> dict:
+        project_id = f"proj-{uuid.uuid4().hex[:10]}"
+        with session_factory() as session:
+            session.add(
+                ProjectRecord(
+                    id=project_id,
+                    name=payload.name,
+                    goal=payload.goal,
+                    description=payload.description,
+                    business_context={**payload.business_context, "permission_posture": payload.permission_posture},
+                    technical_preferences=payload.technical_preferences,
+                    architecture_preferences=payload.architecture_preferences,
+                    deployment_preferences=payload.deployment_preferences,
+                    approval_policy_id=payload.permission_posture,
+                    provider_policy_id=json.dumps(payload.provider_preferences),
+                    workspace_id=f"ws-{project_id}",
+                    status="active",
+                )
+            )
+            session.commit()
+        event_store.append(EventEnvelope(source="api.factory", event_type="project.created", project_id=project_id, payload={"name": payload.name, "permission_posture": payload.permission_posture, "advanced_policy": payload.advanced_policy_json}))
+        return {"project_id": project_id, "status": "created"}
+
+    @app.post("/api/factory/projects/{project_id}/runs")
+    async def create_factory_run(project_id: str, payload: FactoryRunCreateRequest = Body(...)) -> dict:
+        run_id = f"run-{uuid.uuid4().hex[:10]}"
+        with session_factory() as session:
+            project = session.get(ProjectRecord, project_id)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            session.add(
+                GoalRunRecord(
+                    id=run_id,
+                    project_id=project_id,
+                    root_goal_text=payload.root_goal_text or project.goal,
+                    triggering_user_action=payload.user_action,
+                    status="created",
+                    current_phase="planning",
+                )
+            )
+            session.commit()
+        event_store.append(EventEnvelope(source="api.factory", event_type="run.created", project_id=project_id, run_id=run_id, payload={"user_action": payload.user_action}))
+        return {"project_id": project_id, "run_id": run_id, "status": "created"}
+
+    @app.get("/api/factory/events")
+    async def query_factory_events(project_id: str | None = Query(default=None), run_id: str | None = Query(default=None), cursor: str | None = Query(default=None), limit: int = Query(default=200)) -> dict:
+        return {"events": event_store.query(project_id=project_id, run_id=run_id, cursor=cursor, limit=limit)}
+
+    @app.get("/api/factory/events/stream")
+    async def stream_factory_events(project_id: str | None = Query(default=None), run_id: str | None = Query(default=None), cursor: str | None = Query(default=None)):
+        StreamingResponse = getattr(importlib.import_module("fastapi.responses"), "StreamingResponse")
+
+        async def _gen():
+            for item in event_store.query(project_id=project_id, run_id=run_id, cursor=cursor, limit=500):
+                yield f"data: {json.dumps(item)}\n\n"
+            async for evt in event_store.subscribe():
+                if project_id and evt.get("project_id") != project_id:
+                    continue
+                if run_id and evt.get("run_id") != run_id:
+                    continue
+                yield f"data: {json.dumps(evt)}\n\n"
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @app.post("/api/factory/node-agents/register")
+    async def register_node_agent(payload: NodeAgentRegisterRequest = Body(...)) -> dict:
+        with session_factory() as session:
+            existing = session.get(NodeAgentRegistrationRecord, payload.node_id)
+            if existing is None:
+                existing = NodeAgentRegistrationRecord(node_id=payload.node_id, name=payload.name)
+                session.add(existing)
+            existing.name = payload.name
+            existing.capabilities_json = payload.capabilities_json
+            existing.tools_json = payload.tools_json
+            existing.endpoint_url = payload.endpoint_url
+            existing.auth_config_json = payload.auth_config_json
+            existing.status = "online"
+            existing.last_heartbeat = datetime.utcnow()
+            session.commit()
+        event_store.append(EventEnvelope(source="api.factory.node_agent", event_type="node_agent.registered", payload={"node_id": payload.node_id, "name": payload.name}))
+        return {"status": "registered", "node_id": payload.node_id}
+
+    @app.post("/api/factory/node-agents/{node_id}/heartbeat")
+    async def heartbeat_node_agent(node_id: str) -> dict:
+        with session_factory() as session:
+            agent = session.get(NodeAgentRegistrationRecord, node_id)
+            if agent is None:
+                raise HTTPException(status_code=404, detail="Node agent not found")
+            agent.last_heartbeat = datetime.utcnow()
+            agent.status = "online"
+            session.commit()
+        event_store.append(EventEnvelope(source="api.factory.node_agent", event_type="node_agent.heartbeat", payload={"node_id": node_id}))
+        return {"status": "ok", "node_id": node_id}
+
+    @app.get("/api/factory/node-agents")
+    async def list_node_agents() -> dict:
+        with session_factory() as session:
+            rows = session.query(NodeAgentRegistrationRecord).order_by(NodeAgentRegistrationRecord.name.asc()).all()
+        return {
+            "node_agents": [
+                {
+                    "node_id": row.node_id,
+                    "name": row.name,
+                    "status": row.status,
+                    "last_heartbeat": row.last_heartbeat.isoformat() if row.last_heartbeat else None,
+                    "endpoint_url": row.endpoint_url,
+                }
+                for row in rows
+            ]
+        }
+
     @app.websocket("/ws/logs")
     async def ws_logs(websocket: WebSocket):
         await hub.connect(websocket)
@@ -703,5 +862,14 @@ def create_api_app() -> Any:
                 await websocket.receive_text()
         finally:
             hub.disconnect(websocket)
+
+    @app.websocket("/ws/factory/events")
+    async def ws_factory_events(websocket: WebSocket):
+        await websocket.accept()
+        try:
+            async for event in event_store.subscribe():
+                await websocket.send_json(event)
+        finally:
+            await websocket.close()
 
     return app

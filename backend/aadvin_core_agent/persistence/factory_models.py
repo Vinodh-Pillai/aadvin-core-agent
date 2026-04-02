@@ -238,9 +238,50 @@ class PermissionRequestRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
+class FactoryTaskLeaseRecord(Base):
+    __tablename__ = "factory_task_leases"
+    lease_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(64), index=True)
+    agent_id: Mapped[str] = mapped_column(String(64), index=True)
+    run_id: Mapped[str] = mapped_column(String(64), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="active")
+
+
+class NodeAgentRegistrationRecord(Base):
+    __tablename__ = "factory_node_agents"
+    node_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(255), index=True)
+    capabilities_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    tools_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(32), index=True, default="offline")
+    last_heartbeat: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    endpoint_url: Mapped[str] = mapped_column(Text, default="")
+    auth_config_json: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class UnifiedEventRecord(Base):
+    __tablename__ = "factory_unified_events"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    timestamp: Mapped[str] = mapped_column(String(40), index=True)
+    source: Mapped[str] = mapped_column(String(128), index=True)
+    project_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    task_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    agent_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    event_type: Mapped[str] = mapped_column(String(128), index=True)
+    severity: Mapped[str] = mapped_column(String(16), default="info")
+    payload_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    trace_json: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
 Index("ix_factory_tasks_run_status", FactoryTaskRecord.goal_run_id, FactoryTaskRecord.status)
 Index("ix_factory_events_run_time", FactoryEventRecord.goal_run_id, FactoryEventRecord.emitted_at)
 Index("ix_factory_dependency_task", FactoryTaskDependencyRecord.task_id, FactoryTaskDependencyRecord.depends_on_task_id)
 Index("ix_factory_artifacts_task_type", ArtifactRecord.project_id, ArtifactRecord.producer_task_id, ArtifactRecord.artifact_type)
 Index("ix_factory_evidence_task_status", EvidenceRecord.task_id, EvidenceRecord.evidence_type, EvidenceRecord.status)
 Index("ix_factory_permissions_unresolved", PermissionRequestRecord.status, PermissionRequestRecord.project_id, PermissionRequestRecord.goal_run_id)
+Index("ix_factory_task_leases_run_status", FactoryTaskLeaseRecord.run_id, FactoryTaskLeaseRecord.status)
+Index("ix_factory_unified_events_project_run_time", UnifiedEventRecord.project_id, UnifiedEventRecord.run_id, UnifiedEventRecord.timestamp)
