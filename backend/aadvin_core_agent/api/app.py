@@ -7,7 +7,7 @@ import importlib
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from aadvin_core_agent.contracts.event_envelope import EventEnvelope
 from aadvin_core_agent.events.event_store import EventStore
@@ -41,7 +41,13 @@ def create_api_app() -> Any:
         name: str = Field(min_length=1)
         goal: str = Field(min_length=1)
         description: str = ""
-        permission_posture: str = "autonomous"
+        business_context: dict[str, Any] = Field(default_factory=dict)
+        technical_preferences: dict[str, Any] = Field(default_factory=dict)
+        architecture_preferences: dict[str, Any] = Field(default_factory=dict)
+        deployment_preferences: dict[str, Any] = Field(default_factory=dict)
+        provider_preferences: dict[str, Any] = Field(default_factory=dict)
+        permission_posture: Literal["autonomous", "balanced", "restricted"] = "autonomous"
+        advanced_policy_json: dict[str, Any] = Field(default_factory=dict)
 
     class FactoryRunCreateRequest(BaseModel):
         user_action: str = "user_requested_run"
@@ -92,17 +98,41 @@ def create_api_app() -> Any:
     @app.post("/api/factory/projects")
     async def factory_create_project(payload: FactoryProjectCreateRequest) -> dict[str, Any]:
         project_id = f"proj-{uuid.uuid4().hex[:10]}"
+        description = getattr(payload, "description", "") or ""
+        permission_posture = getattr(payload, "permission_posture", "autonomous") or "autonomous"
+        business_context = dict(getattr(payload, "business_context", {}) or {})
+        technical_preferences = dict(getattr(payload, "technical_preferences", {}) or {})
+        architecture_preferences = dict(getattr(payload, "architecture_preferences", {}) or {})
+        deployment_preferences = dict(getattr(payload, "deployment_preferences", {}) or {})
+        provider_preferences = dict(getattr(payload, "provider_preferences", {}) or {})
+        advanced_policy_json = dict(getattr(payload, "advanced_policy_json", {}) or {})
+
+        business_context["permission_posture"] = permission_posture
+        business_context["provider_preferences"] = provider_preferences
+        business_context["advanced_policy_json"] = advanced_policy_json
+
         with session_factory() as db:
             record = ProjectRecord(
                 id=project_id,
                 name=payload.name,
                 goal=payload.goal,
-                description=payload.description,
-                business_context={"permission_posture": payload.permission_posture},
+                description=description,
+                business_context=business_context,
+                technical_preferences=technical_preferences,
+                architecture_preferences=architecture_preferences,
+                deployment_preferences=deployment_preferences,
                 status="active",
             )
             db.add(record)
-            db.add(FactoryEventRecord(project_id=project_id, goal_run_id="", task_id=None, event_type="project.created", payload_json={"name": payload.name, "permission_posture": payload.permission_posture}))
+            db.add(
+                FactoryEventRecord(
+                    project_id=project_id,
+                    goal_run_id="",
+                    task_id=None,
+                    event_type="project.created",
+                    payload_json={"name": payload.name, "permission_posture": permission_posture},
+                )
+            )
             db.commit()
         event_store.append(EventEnvelope(source="factory.api", event_type="project.created", project_id=project_id, payload={"name": payload.name}))
         return {"project_id": project_id}
